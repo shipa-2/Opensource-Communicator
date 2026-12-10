@@ -66,6 +66,8 @@ public:
     static QString platformAssetToken();
     static QString findAssetUrl(const QJsonObject &releaseObject);
     static QString phaseTitle(Phase phase);
+    static bool isFhsSystemInstall(const QString &installRoot);
+    static bool runningFromSystemInstall();
 
     void downloadAndInstall(const QUrl &url, const QString &fileName);
 

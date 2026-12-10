@@ -541,6 +541,15 @@ SettingsDialog::SettingsDialog(itl::CommunicatorClient *client, itl::CallManager
   updateLayout->addWidget(m_updateReleaseBtn);
   updateLayout->addWidget(m_updatePreReleaseBtn);
   updateLayout->addWidget(m_updateStatus);
+  if (itl::AppUpdater::runningFromSystemInstall()) {
+    auto *systemInstallHint = new QLabel(
+        tr("Установка из AUR/пакетного менеджера: автообновление заменяет только "
+           "/usr/bin и /usr/lib. Для полного обновления предпочтительнее "
+           "yay -Syu opensource-communicator-git."));
+    systemInstallHint->setWordWrap(true);
+    systemInstallHint->setObjectName(QStringLiteral("mutedHint"));
+    updateLayout->addWidget(systemInstallHint);
+  }
   infoLayout->addWidget(updateBox);
 
   infoLayout->addStretch();

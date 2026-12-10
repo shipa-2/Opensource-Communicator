@@ -262,6 +262,18 @@ QString AppUpdater::platformAssetToken()
 #endif
 }
 
+bool AppUpdater::isFhsSystemInstall(const QString &installRoot)
+{
+  return installRoot == QStringLiteral("/usr") || installRoot.startsWith(QStringLiteral("/usr/"));
+}
+
+bool AppUpdater::runningFromSystemInstall()
+{
+  const QString appPath = QCoreApplication::applicationFilePath();
+  return appPath.startsWith(QStringLiteral("/usr/bin/"))
+         || appPath.startsWith(QStringLiteral("/usr/local/bin/"));
+}
+
 QString AppUpdater::phaseTitle(Phase phase)
 {
   switch (phase) {
@@ -539,8 +551,11 @@ bool AppUpdater::applyPayload(const QString &payloadRoot, const QString &install
         !copyRecursively(payloadRoot + QStringLiteral("/lib"), libDir, errorOut)) {
       return false;
     }
-    if (QDir(payloadRoot + QStringLiteral("/share")).exists() &&
-        !copyRecursively(payloadRoot + QStringLiteral("/share"), installRoot + QStringLiteral("/share"), errorOut)) {
+    // Do not overwrite /usr/share/applications from the portable tarball on FHS
+    // installs (AUR, distro packages): the bundled .desktop may point at /opt/…
+    if (!isFhsSystemInstall(installRoot) && QDir(payloadRoot + QStringLiteral("/share")).exists()
+        && !copyRecursively(payloadRoot + QStringLiteral("/share"), installRoot + QStringLiteral("/share"),
+                           errorOut)) {
       return false;
     }
 
@@ -551,7 +566,8 @@ bool AppUpdater::applyPayload(const QString &payloadRoot, const QString &install
     }
 
     if (relaunchPathOut) {
-      *relaunchPathOut = newExePath;
+      *relaunchPathOut = isFhsSystemInstall(installRoot) ? QCoreApplication::applicationFilePath()
+                                                         : newExePath;
     }
     return true;
   }
@@ -564,15 +580,19 @@ bool AppUpdater::applyPayload(const QString &payloadRoot, const QString &install
 
 QString AppUpdater::relaunchPathForInstall(const QString &installRoot) const
 {
-  if (!m_relaunchPath.isEmpty()) {
+  const QString currentExe = QCoreApplication::applicationFilePath();
+  if (isFhsSystemInstall(installRoot)) {
+    return currentExe;
+  }
+  if (!m_relaunchPath.isEmpty() && QFile::exists(m_relaunchPath)) {
     return m_relaunchPath;
   }
-  const QString exeName = QFileInfo(QCoreApplication::applicationFilePath()).fileName();
+  const QString exeName = QFileInfo(currentExe).fileName();
   const QString releaseLayoutExe = installRoot + QStringLiteral("/bin/") + exeName;
   if (QFile::exists(releaseLayoutExe)) {
     return releaseLayoutExe;
   }
-  return QCoreApplication::applicationFilePath();
+  return currentExe;
 }
 
 bool AppUpdater::installRootWritable(const QString &installRoot) const
@@ -612,6 +632,7 @@ bool AppUpdater::elevateAndApply(const QString &payloadRoot, const QString &inst
 
   const QString exeName = QFileInfo(exePath).fileName();
   const QString relaunchPath = installRoot + QStringLiteral("/bin/") + exeName;
+  const bool fhsInstall = isFhsSystemInstall(installRoot);
   QTextStream out(&script);
   out << "#!/bin/sh\n";
   out << "set -e\n";
@@ -624,17 +645,21 @@ bool AppUpdater::elevateAndApply(const QString &payloadRoot, const QString &inst
       out << "cp -a " << shellQuote(payloadRoot + QStringLiteral("/lib/.")) << " "
           << shellQuote(installRoot + QStringLiteral("/lib/")) << "\n";
     }
-    if (QDir(payloadRoot + QStringLiteral("/share")).exists()) {
+    if (!fhsInstall && QDir(payloadRoot + QStringLiteral("/share")).exists()) {
       out << "mkdir -p " << shellQuote(installRoot + QStringLiteral("/share")) << "\n";
       out << "cp -a " << shellQuote(payloadRoot + QStringLiteral("/share/.")) << " "
           << shellQuote(installRoot + QStringLiteral("/share/")) << "\n";
     }
-    out << "rm -f " << shellQuote(installRoot + QLatin1Char('/') + exeName) << "\n";
+    if (!fhsInstall) {
+      out << "rm -f " << shellQuote(installRoot + QLatin1Char('/') + exeName) << "\n";
+    }
   } else {
     out << "cp -a " << shellQuote(payloadRoot + QStringLiteral("/.")) << " "
         << shellQuote(installRoot + QStringLiteral("/")) << "\n";
   }
-  out << "exec " << shellQuote(QFile::exists(relaunchPath) ? relaunchPath : exePath) << " \"$@\" &\n";
+  const QString restartExe =
+      fhsInstall ? exePath : (QFile::exists(relaunchPath) ? relaunchPath : exePath);
+  out << "exec " << shellQuote(restartExe) << " \"$@\" &\n";
   script.close();
   script.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
 
