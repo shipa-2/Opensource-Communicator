@@ -85,9 +85,14 @@ void ExternalMediaPauser::pause()
     const QString status = playbackStatus(service);
     if (status == QStringLiteral("Playing")) {
       m_playingServices.append(service);
+      callPlayerMethod(service, "Pause");
+    } else if (status.isEmpty()) {
+      // Browser media sessions often omit or delay PlaybackStatus —
+      // pause them too, but don't resume them afterwards.
+      callPlayerMethod(service, "Pause");
     }
-    // Pause every MPRIS player: browsers often omit or delay PlaybackStatus.
-    callPlayerMethod(service, "Pause");
+    // Paused/stopped players are left alone: a stray Pause may toggle
+    // playback back on in some players.
   }
   if (!m_playingServices.isEmpty()) {
     qCInfo(lcMediaPause) << "Paused MPRIS players:" << m_playingServices;

@@ -11,6 +11,8 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPushButton>
+#include <QDesktopServices>
+#include <QUrl>
 #include <QRegularExpression>
 #include <QRegularExpressionValidator>
 #include <QTextEdit>
@@ -154,6 +156,26 @@ CallAvatarWidget *callAvatarWidget(QWidget *widget)
 {
   return static_cast<CallAvatarWidget *>(widget);
 }
+
+// Extracts a phone number suitable for tg://resolve. Peers like
+// "701@pbx.example.com" (internal SIP addresses) yield nothing.
+QString telegramPhoneForPeer(const QString &peer)
+{
+  if (peer.contains(QLatin1Char('@'))) {
+    return {};
+  }
+  QString digits;
+  digits.reserve(peer.size());
+  for (const QChar ch : peer) {
+    if (ch.isDigit()) {
+      digits.append(ch);
+    }
+  }
+  if (digits.size() < 7 || digits.size() > 15) {
+    return {};
+  }
+  return digits;
+}
 } // namespace
 
 void CallWindow::refreshAppearance()
@@ -193,6 +215,12 @@ void CallWindow::buildUi()
   m_detailLabel->setAlignment(Qt::AlignCenter);
   m_detailLabel->setWordWrap(true);
   root->addWidget(m_detailLabel);
+
+  m_telegramBtn = new QPushButton(tr("Написать в Telegram"));
+  m_telegramBtn->setObjectName(QStringLiteral("callTelegramBtn"));
+  m_telegramBtn->setVisible(false);
+  m_telegramBtn->setToolTip(tr("Открыть чат Telegram с этим номером"));
+  root->addWidget(m_telegramBtn, 0, Qt::AlignHCenter);
 
   m_avatarPanel = new QWidget(this);
   auto *avatarRow = new QHBoxLayout(m_avatarPanel);
@@ -334,6 +362,12 @@ void CallWindow::buildUi()
   });
   connect(m_transferBtn, &QPushButton::clicked, this, &CallWindow::transferRequested);
   connect(m_dtmfToggleBtn, &QPushButton::toggled, this, &CallWindow::setDtmfPanelVisible);
+  connect(m_telegramBtn, &QPushButton::clicked, this, [this]() {
+    const QString phone = telegramPhoneForPeer(m_peer);
+    if (!phone.isEmpty()) {
+      QDesktopServices::openUrl(QUrl(QStringLiteral("tg://resolve?phone=%1").arg(phone)));
+    }
+  });
   connect(m_videoToggleBtn, &QPushButton::toggled, this, [this](bool enabled) {
     m_videoToggleBtn->setText(enabled ? tr("Стоп видео") : tr("Включить видео"));
     emit videoSendingRequested(enabled);
@@ -508,6 +542,7 @@ void CallWindow::setMode(Mode mode)
   m_transferBtn->setEnabled(activeCall);
   m_dtmfToggleBtn->setEnabled(activeCall);
   m_dtmfEnabled = activeCall;
+  updateTelegramButton();
 
   if (mode == Mode::Hidden) {
     setMinimumSize(0, 0);
@@ -718,6 +753,9 @@ void CallWindow::setVideoCall(bool enabled)
   }
   if (m_dtmfToggleBtn) {
     m_dtmfToggleBtn->setVisible(!enabled && m_mode != Mode::Hidden);
+  }
+  if (m_telegramBtn) {
+    m_telegramBtn->setVisible(!enabled && m_mode != Mode::Hidden);
   }
   if (!enabled) {
     m_remoteVideo->clear();
@@ -1065,6 +1103,17 @@ void CallWindow::updateHoldButtonEnabled()
   }
   const bool activeCall = m_mode == Mode::Active || m_mode == Mode::IncomingAccepted;
   m_holdBtn->setEnabled(activeCall && !m_remoteOnHold);
+}
+
+void CallWindow::updateTelegramButton()
+{
+  if (!m_telegramBtn) {
+    return;
+  }
+  const bool activeCall = m_mode == Mode::Active || m_mode == Mode::IncomingAccepted;
+  const bool outgoingCall = m_mode == Mode::Outgoing;
+  m_telegramBtn->setVisible((activeCall || outgoingCall) && !m_videoCall);
+  m_telegramBtn->setEnabled(activeCall && !telegramPhoneForPeer(m_peer).isEmpty());
 }
 
 QString CallWindow::formatDuration(int seconds)

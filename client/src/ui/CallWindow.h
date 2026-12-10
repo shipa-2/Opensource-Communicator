@@ -87,6 +87,7 @@ private:
     void updateDtmfExpandedBounds();
     void updateCollapsedMinimumHeight();
     void updateHoldButtonEnabled();
+    void updateTelegramButton();
     static QString formatDuration(int seconds);
 
     static constexpr int kNormalWidth = 320;
@@ -114,6 +115,7 @@ private:
     QPushButton *m_holdBtn = nullptr;
     QPushButton *m_transferBtn = nullptr;
     QPushButton *m_dtmfToggleBtn = nullptr;
+    QPushButton *m_telegramBtn = nullptr;
     QPushButton *m_videoToggleBtn = nullptr;
     QPushButton *m_screenShareBtn = nullptr;
     QPushButton *m_videoBlurBtn = nullptr;

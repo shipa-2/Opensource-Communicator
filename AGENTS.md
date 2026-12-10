@@ -62,7 +62,7 @@
 
 ### Последняя сессия (коммиты `f7b7edf`, `884d18f`)
 
-- **`ExternalMediaPauser`** — D-Bus MPRIS: `Pause` всех плееров при звонке, `Play` только тех, что играли; ref-count; работает в **демо** через `CallManager::pauseExternalMedia()` / `resumeExternalMedia()`.
+- **`ExternalMediaPauser`** — D-Bus MPRIS: `Pause` только **играющих** плееров (+ браузеры без status) при звонке, `Play` только тех, что играли; ref-count; работает в **демо** через `CallManager::pauseExternalMedia()` / `resumeExternalMedia()`.
 - **Демо-чат** — одно непрочитанное «ты уволен» от `admin@demo.local`, цвет admin `#c0392b`.
 - **Демо-звонок** — случайное моргание индикатора голоса (`startDemoVoiceSimulation`), буква собеседника в аватаре.
 - **Advertise цвета** — вызов при смене аватара в шапке, после настроек, при входе в демо (на сервер в demo не уходит — только debug-log).
@@ -236,8 +236,8 @@ opensource-communicator/
 
 | Событие | Действие |
 |---------|----------|
-| Начало звонка (первый leg в `CallManager`) | `pause()` — D-Bus `Pause` **всех** `org.mpris.MediaPlayer2.*` |
-| Конец последнего звонка (`teardownCall`, `m_calls` пуст) | `resume()` — `Play` только для плееров, бывших `Playing` (или с пустым status — браузеры) |
+| Начало звонка (первый leg в `CallManager`) | `pause()` — D-Bus `Pause` только **играющих** (`Playing`) плееров + браузеров без status; `Paused`/stopped **не трогаем** (иначе Pause может включить воспроизведение) |
+| Конец последнего звонка (`teardownCall`, `m_calls` пуст) | `resume()` — `Play` только для плееров, бывших `Playing` |
 | Демо-звонок | `MainWindow::startDemoCallSimulation` → `pauseExternalMedia`; сброс → `stopDemoCallSimulation` → `resume` |
 | Перевод / сброс | `resumeExternalMediaIfIdle()` в `MainWindow::onCallStateChanged` |
 
@@ -261,6 +261,7 @@ opensource-communicator/
 | Демо-VAD | `setRemoteSpeakingIndicator` + таймер в `startDemoVoiceSimulation` |
 | Таймер разговора | `beginConversationTimer()` по сигналу `CallManager::remoteAudioStarted`, не по `connected` |
 | До первого аудио | Текст «Соединение...» в `m_timerLabel` |
+| Кнопка «Написать в Telegram» | `m_telegramBtn` — видна в звонке (не в video), активна только при телефонном номере (7–15 цифр, без `@`); клик → `tg://resolve?phone=<digits>` через `QDesktopServices` |
 
 ---
 
@@ -502,7 +503,7 @@ Windows локально: `packaging/windows/build-windows.sh`.
 3. **Контакты** — ветки `useServerContacts()` и demo.
 4. **Звонки** — Opus PT **111**; incoming ring **без** WebRTC до AcceptCall.
 5. **Таймер/запись** — привязка к `remoteAudioStarted`, не к `connected`.
-6. **MPRIS** — только Linux; тест с браузером/Spotify; pause **всех** MPRIS, resume только playing.
+6. **MPRIS** — только Linux; тест с браузером/Spotify; pause **только** `Playing` (+ браузеры без status), resume только playing.
 7. **Демо** — отдельные ветки `m_demoMode`; звонок не через `CallManager`.
 8. **Qt 6.4** — `#if QT_VERSION >= 6.5` для новых API.
 9. **Help на Windows** — только **PNG** (`help.png`), не JPEG.
