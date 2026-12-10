@@ -102,6 +102,8 @@ public:
     static QString fileShareNoticeBody(const QString &key);
     ChatFilePayload chatFileOffer(const QString &key) const;
     static bool isOpenping(const QString &body);
+    /// Phone, extension, or other dialable peer id (not login@domain IM addresses).
+    static bool isPhonePeer(QString peer);
     static QString extractFileTransferName(const QString &body);
     static QByteArray extractFileTransferData(const QString &body);
     void setDemoMode(bool enabled);
@@ -154,7 +156,6 @@ private:
     void markOpenpingSent(const QString &peer);
     bool storeMessage(const InstantMessage &im, bool replaceOptimisticOutgoing);
     static bool looksLikePhone(QString value);
-    static bool isPhonePeer(QString peer);
     static QString phoneFromPeer(QString peer);
     static QPixmap scaleAvatarForShare(const QPixmap &pixmap);
     static QString encodeAvatarShareBody(const QPixmap &scaledPngPixmap, QByteArray *outPng = nullptr);

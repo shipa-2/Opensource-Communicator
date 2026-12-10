@@ -27,6 +27,7 @@ signals:
     void callRequested(const QString &peer);
     void chatRequested(const QString &peer);
     void notesRequested(const QString &peer);
+    void copyNumberRequested(const QString &number);
 
 protected:
     void contextMenuEvent(QContextMenuEvent *event) override;

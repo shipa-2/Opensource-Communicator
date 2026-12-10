@@ -1,5 +1,6 @@
 #include "HistoryRowWidget.h"
 
+#include "chat/ChatManager.h"
 #include "ui/StyleHelper.h"
 
 #include <QApplication>
@@ -179,6 +180,11 @@ void HistoryRowWidget::contextMenuEvent(QContextMenuEvent *event)
   menu.addAction(tr("Позвонить"), this, [this]() { emit callRequested(m_peer); });
   menu.addAction(tr("Сообщение"), this, [this]() { emit chatRequested(m_peer); });
   menu.addAction(tr("Заметка"), this, [this]() { emit notesRequested(m_peer); });
+  if (itl::ChatManager::isPhonePeer(m_peer)) {
+    menu.addSeparator();
+    menu.addAction(tr("Скопировать номер"), this,
+                   [this]() { emit copyNumberRequested(m_peer); });
+  }
   menu.exec(event->globalPos());
   event->accept();
 }

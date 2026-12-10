@@ -2612,6 +2612,9 @@ void MainWindow::rebuildHistoryList()
         }
       }
     });
+    connect(rowWidget, &HistoryRowWidget::copyNumberRequested, this, [](const QString &number) {
+      QApplication::clipboard()->setText(number);
+    });
 
     auto *item = new QListWidgetItem;
     item->setData(Qt::UserRole, entry.peer);
