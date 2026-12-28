@@ -485,6 +485,16 @@ SettingsDialog::SettingsDialog(itl::CommunicatorClient *client, itl::CallManager
   connect(m_recordingCombinedCheck, &QCheckBox::toggled, this, updatePreview);
   updatePreview();
 
+  auto *transcribeBtn = new QPushButton(tr("Расшифровать все звонки"));
+  transcribeBtn->setToolTip(tr("Скачать модель TinyASR (если нужно) и расшифровать все сохранённые записи звонков"));
+  connect(transcribeBtn, &QPushButton::clicked, this, [this]() {
+    // Apply/close Settings first; MainWindow opens a non-modal transcription window
+    // so calls and the rest of the communicator remain usable during transcription.
+    onAccept();
+    emit transcribeAllRequested();
+  });
+  recordingLayout->addWidget(transcribeBtn);
+
   recordingLayout->addStretch();
   tabs->addTab(recordingTab, tr("Запись"));
 
@@ -1211,3 +1221,4 @@ void SettingsDialog::startAutoUpdate(const itl::AppUpdater::ChannelOffer &offer,
   m_updatePreReleaseBtn->setEnabled(false);
   m_appUpdater->downloadAndInstall(QUrl(offer.assetUrl), offer.fileName);
 }
+

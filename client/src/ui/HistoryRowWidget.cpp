@@ -156,7 +156,7 @@ void HistoryRowWidget::paintEvent(QPaintEvent *event)
   fill.setAlpha(m_selected ? 55 : 35);
   const qreal penW = m_selected ? 1.5 : 1.0;
   const qreal margin = 2.0;
-  const qreal radius = 6.0;
+  const qreal radius = 4.0;
   const QRectF frame = QRectF(rect()).adjusted(margin, margin, -margin, -margin);
 
   painter.setPen(Qt::NoPen);
@@ -177,6 +177,12 @@ void HistoryRowWidget::contextMenuEvent(QContextMenuEvent *event)
 {
   QMenu menu(this);
   itl::applyPopupMenuStyle(&menu);
+  if (m_recordingMode) {
+    menu.addAction(tr("Открыть расшифровку"), this, [this]() { emit notesRequested(m_peer); });
+    menu.exec(event->globalPos());
+    event->accept();
+    return;
+  }
   menu.addAction(tr("Позвонить"), this, [this]() { emit callRequested(m_peer); });
   menu.addAction(tr("Сообщение"), this, [this]() { emit chatRequested(m_peer); });
   menu.addAction(tr("Заметка"), this, [this]() { emit notesRequested(m_peer); });

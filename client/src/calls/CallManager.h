@@ -14,6 +14,7 @@
 
 #include <QElapsedTimer>
 #include <QHash>
+#include <QSet>
 #include <QImage>
 #include <QObject>
 #include <QTimer>
@@ -132,6 +133,7 @@ private:
     bool isSdpMediaOnHold(const QString &sdp) const;
     void updateHoldStateFromSdp(const QString &leg, const QString &sdp, bool remoteInitiated);
     void answerRemoteUpdate(const QString &leg);
+    void rebuildPeerForMediaRestart(const QString &leg, const QString &reason);
     QString patchSdpLocalAddress(const QString &sdp) const;
     QString extractAudioMid(const QString &sdp) const;
     QString extractVideoMid(const QString &sdp) const;
@@ -175,6 +177,8 @@ private:
     QHash<QString, PeerContext> m_peers;
     QHash<QString, QTimer *> m_publishTimers;
     QHash<QString, QString> m_recordingNames;
+    QHash<QString, int> m_srtpAuthFailureHits;
+    QSet<QString> m_mediaRebuildLegs;
     QString m_activeLeg;
     QString m_remoteAudioStartedLeg;
     mutable int m_outgoingLegCounter = 0;

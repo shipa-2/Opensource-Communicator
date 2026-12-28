@@ -1,10 +1,12 @@
 #pragma once
 
 #include "ContactRowWidget.h"
+#include "asr/TinyAsrTranscriber.h"
 
 #include <QHash>
 #include <QMainWindow>
 #include <QPixmap>
+#include <QPointer>
 #include <QString>
 #include <QVector>
 
@@ -37,6 +39,8 @@ class ChatDialog;
 class ContactRowWidget;
 class DialKeypadWidget;
 class ProfileAvatarWidget;
+class SettingsDialog;
+class TranscriptionDialog;
 
 namespace itl {
 class CommunicatorClient;
@@ -99,6 +103,7 @@ private slots:
     void onServerHistoryLoaded(int requestId, const QJsonObject &response);
     void onFilterChanged(int id);
     void onHistoryDirChanged(int id);
+    void onRecordingsSearchChanged(const QString &text);
     void onHistoryScopeChanged(int id);
     void onHistoryPeriodClicked();
     void onHistorySearchChanged(const QString &text);
@@ -109,7 +114,7 @@ private:
     enum class ContactSortMode { All, Recent, External };
     enum class HistoryDir { All, Incoming, Missed, Outgoing };
     enum class HistoryPeriod { Today, Week, Month, AllTime };
-    enum class HistoryScope { Mine, Company, Internal };
+    enum class HistoryScope { Mine, Company, Internal, Recordings };
 
     struct ContactEntry {
         QString name;
@@ -159,12 +164,18 @@ private:
     void loadCallNotes(const QString &peer);
     void recordCallForPeer(const QString &peer);
     void rebuildHistoryList();
+    void rebuildRecordingsList();
+    void appendRecordingsChunk(int generation);
     void refreshServerHistory();
     void prefetchCompanyHistory();
     void prefetchInternalHistory();
     void runHistorySelfTest();
     QJsonObject buildHistoryRequest(HistoryScope scope) const;
     QList<itl::CallHistoryEntry> currentHistoryEntries() const;
+    QList<itl::CallHistoryEntry> recordingHistoryEntries() const;
+    void openRecordingDialog(const QString &audioPath);
+    void openTranscriptionDialog(const QStringList &preselectFiles = {},
+                                 bool selectAll = false, bool autoStart = false);
     bool historyEntryMatches(const itl::CallHistoryEntry &entry) const;
     void updateHistoryPeriodLabel();
     void applyLinkButtonStyle(QPushButton *button) const;
@@ -242,16 +253,20 @@ private:
     QWidget *m_historyPage = nullptr;
     QWidget *m_historyToolbar = nullptr;
     QWidget *m_historyScopeBar = nullptr;
+    QWidget *m_recordingsPage = nullptr;
+    QWidget *m_recordingsToolbar = nullptr;
     QWidget *m_dialPage = nullptr;
     QMenuBar *m_menuBar = nullptr;
     QLabel *m_wallpaperBg = nullptr;
     bool m_wallpaperActive = false;
     QListWidget *m_contactsList = nullptr;
     QListWidget *m_historyList = nullptr;
+    QListWidget *m_recordingsList = nullptr;
     QLineEdit *m_searchEdit = nullptr;
     QLineEdit *m_dialInput = nullptr;
     DialKeypadWidget *m_dialKeypad = nullptr;
     QLineEdit *m_historySearchEdit = nullptr;
+    QLineEdit *m_recordingsSearchEdit = nullptr;
     QPushButton *m_dialCallBtn = nullptr;
     QPushButton *m_historyPeriodBtn = nullptr;
     QButtonGroup *m_filterGroup = nullptr;
@@ -275,22 +290,40 @@ private:
     HistoryPeriod m_historyPeriod = HistoryPeriod::Week;
     HistoryScope m_historyScope = HistoryScope::Mine;
     QString m_historySearch;
+    QString m_recordingsSearch;
+    QList<itl::RecordingEntry> m_recordingsCache;
+    QList<itl::RecordingEntry> m_recordingsPending;
+    int m_recordingsPendingIndex = 0;
+    int m_recordingsBuildGeneration = 0;
+    QString m_recordingsCacheDirectory;
+    QString m_recordingsBuiltDirectory;
+    QString m_recordingsBuiltSearch;
+    qint64 m_recordingsCacheDirMtimeMs = -1;
+    qint64 m_recordingsBuiltDirMtimeMs = -1;
+    QHash<QString, QString> m_transcriptTextCache;
+    bool m_recordingsCacheValid = false;
+    bool m_recordingsBuiltValid = false;
     QHash<QString, CallTracking> m_callTracking;
     QString m_demoCallLeg;
     QTimer *m_demoVoiceTimer = nullptr;
     QTimer *m_demoIncomingCallTimer = nullptr;
     QString m_demoIncomingCallPeer;
     QTimer *m_demoOscDiscoverTimer = nullptr;
+    QPointer<TranscriptionDialog> m_transcriptionDialog;
+    QPointer<SettingsDialog> m_settingsDialog;
     bool m_demoVoiceActive = false;
     QList<itl::CallHistoryEntry> m_demoCallHistory;
     QList<itl::CallHistoryEntry> m_serverHistory;
     QList<itl::CallHistoryEntry> m_companyHistory;
     QList<itl::CallHistoryEntry> m_internalHistory;
+    QList<itl::CallHistoryEntry> m_historySearchResults;
     int m_historyRequestId = -1;
     int m_companyHistoryRequestId = -1;
     int m_internalHistoryRequestId = -1;
+    int m_historySearchRequestId = -1;
     HistoryScope m_historyRequestScope = HistoryScope::Mine;
     bool m_historyLoading = false;
     bool m_companyHistoryLoading = false;
     bool m_internalHistoryLoading = false;
+    bool m_historySearchLoading = false;
 };

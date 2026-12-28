@@ -20,6 +20,7 @@ public:
     QString peer() const { return m_peer; }
     QString displayName() const { return m_displayName; }
     void setSelected(bool selected);
+    void setRecordingMode(bool enabled) { m_recordingMode = enabled; }
     void setChromeAlpha(int alpha);
     void refreshAppearance();
 
@@ -50,6 +51,7 @@ private:
     bool m_missed = false;
     bool m_selected = false;
     bool m_hovered = false;
+    bool m_recordingMode = false;
     int m_chromeAlpha = 255;
 
     QLabel *m_arrowLabel = nullptr;

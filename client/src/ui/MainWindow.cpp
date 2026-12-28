@@ -4,6 +4,8 @@
 #include "ConferenceDialog.h"
 #include "DialKeypadWidget.h"
 #include "TransferDialog.h"
+#include "TranscriptionDialog.h"
+#include "asr/TinyAsrTranscriber.h"
 #include "ContactRowWidget.h"
 #include "HistoryRowWidget.h"
 #include "HelpDialog.h"
@@ -45,6 +47,9 @@
 #include <QRegion>
 #include <QStyleOptionButton>
 #include <QRegularExpression>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QSignalBlocker>
 #include <QButtonGroup>
 #include <QAbstractButton>
@@ -64,6 +69,7 @@
 #include <QDateTime>
 #include <QTime>
 #include <QFont>
+#include <QFontMetrics>
 #include <QApplication>
 #include <QBuffer>
 #include <QClipboard>
@@ -501,6 +507,8 @@ void applySearchEditTransparency(QLineEdit *edit, bool enabled, int alpha)
   if (!edit) {
     return;
   }
+  // Same field height as the filter buttons across Contacts and History.
+  edit->setMinimumHeight(30);
   // Keep the system QLineEdit (placeholder, hover, focus ring) at every opacity.
   edit->setStyleSheet({});
   edit->setAttribute(Qt::WA_StyledBackground, false);
@@ -607,6 +615,8 @@ void applyCheckableFilterButtonStyle(QPushButton *button, bool /*checked*/)
   if (!button) {
     return;
   }
+  // Shared height for all filter/period/scope buttons so rows match per-pixel.
+  button->setMinimumHeight(30);
   applyNativePushButton(button);
   if (!button->property("itlAccentCheckedFilter").toBool()) {
     button->setProperty("itlAccentCheckedFilter", true);
@@ -824,12 +834,16 @@ MainWindow::MainWindow(itl::CommunicatorClient *client, itl::CallManager *calls,
   m_tabStack->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
   root->addWidget(m_tabStack, 1);
   connect(m_tabBar, &QTabBar::currentChanged, m_tabStack, &QStackedWidget::setCurrentIndex);
-  connect(m_tabBar, &QTabBar::currentChanged, this, [this](int) {
+  connect(m_tabBar, &QTabBar::currentChanged, this, [this](int index) {
     for (QWidget *host : {static_cast<QWidget *>(m_contactsPage), static_cast<QWidget *>(m_historyPage),
+                          static_cast<QWidget *>(m_recordingsPage),
                           static_cast<QWidget *>(m_dialPage)}) {
       syncDimOverlayGeometry(host);
     }
     syncDimOverlayGeometry(m_tabStrip);
+    if (m_tabStack && m_recordingsPage && m_tabStack->indexOf(m_recordingsPage) == index) {
+      rebuildRecordingsList();
+    }
   });
 
   auto *contactsPage = new QWidget;
@@ -842,7 +856,9 @@ MainWindow::MainWindow(itl::CommunicatorClient *client, itl::CallManager *calls,
   m_contactsToolbar = new QWidget(contactsPage);
   m_contactsToolbar->setObjectName(QStringLiteral("contactsToolbar"));
   auto *toolbarLayout = new QVBoxLayout(m_contactsToolbar);
-  toolbarLayout->setContentsMargins(6, 6, 6, 6);
+  // Horizontal margins 0 so filter buttons / search align pixel-exact with the list edges
+  // (page layout already provides the outer 8 px gutter).
+  toolbarLayout->setContentsMargins(0, 6, 0, 6);
   toolbarLayout->setSpacing(8);
 
   auto *filterRow = new QHBoxLayout;
@@ -870,6 +886,7 @@ MainWindow::MainWindow(itl::CommunicatorClient *client, itl::CallManager *calls,
   m_searchEdit = new QLineEdit;
   m_searchEdit->setObjectName(QStringLiteral("searchEdit"));
   m_searchEdit->setPlaceholderText(tr("Введите номер или имя контакта"));
+  m_searchEdit->setClearButtonEnabled(true);
   toolbarLayout->addWidget(m_searchEdit);
   contactsLayout->addWidget(m_contactsToolbar);
 
@@ -915,19 +932,8 @@ MainWindow::MainWindow(itl::CommunicatorClient *client, itl::CallManager *calls,
   m_historyToolbar = new QWidget(historyPage);
   m_historyToolbar->setObjectName(QStringLiteral("historyToolbar"));
   auto *historyToolbarLayout = new QVBoxLayout(m_historyToolbar);
-  historyToolbarLayout->setContentsMargins(6, 6, 6, 6);
+  historyToolbarLayout->setContentsMargins(0, 6, 0, 6);
   historyToolbarLayout->setSpacing(8);
-
-  auto *periodRow = new QHBoxLayout;
-  periodRow->addWidget(new QLabel(tr("Показать за:")));
-  m_historyPeriodBtn = new QPushButton;
-  m_historyPeriodBtn->setObjectName(QStringLiteral("linkButton"));
-  m_historyPeriodBtn->setFlat(true);
-  m_historyPeriodBtn->setCursor(Qt::PointingHandCursor);
-  applyLinkButtonStyle(m_historyPeriodBtn);
-  periodRow->addWidget(m_historyPeriodBtn);
-  periodRow->addStretch();
-  historyToolbarLayout->addLayout(periodRow);
 
   auto *historyFilterRow = new QHBoxLayout;
   m_historyDirGroup = new QButtonGroup(this);
@@ -950,11 +956,32 @@ MainWindow::MainWindow(itl::CommunicatorClient *client, itl::CallManager *calls,
   }
   historyToolbarLayout->addLayout(historyFilterRow);
 
+  auto *historySearchRow = new QHBoxLayout;
+  historySearchRow->setSpacing(6);
   m_historySearchEdit = new QLineEdit;
   m_historySearchEdit->setObjectName(QStringLiteral("searchEdit"));
   m_historySearchEdit->setPlaceholderText(tr("Поиск в истории звонков"));
   m_historySearchEdit->setClearButtonEnabled(true);
-  historyToolbarLayout->addWidget(m_historySearchEdit);
+  historySearchRow->addWidget(m_historySearchEdit, 1);
+  m_historyPeriodBtn = new QPushButton;
+  m_historyPeriodBtn->setObjectName(QStringLiteral("historyPeriodBtn"));
+  m_historyPeriodBtn->setCursor(Qt::PointingHandCursor);
+  m_historyPeriodBtn->setToolTip(tr("Показать за период"));
+  m_historyPeriodBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+  {
+    const QFontMetrics fm(m_historyPeriodBtn->font());
+    const QStringList labels = {tr("сегодня"), tr("текущую неделю"),
+                                tr("текущий месяц"), tr("всё время")};
+    int maxTextWidth = 0;
+    for (const QString &label : labels) {
+      maxTextWidth = qMax(maxTextWidth, fm.horizontalAdvance(label));
+    }
+    // Constant width across all period labels so the search field does not jump.
+    m_historyPeriodBtn->setFixedWidth(maxTextWidth + 28);
+  }
+  applyCheckableFilterButtonStyle(m_historyPeriodBtn, false);
+  historySearchRow->addWidget(m_historyPeriodBtn);
+  historyToolbarLayout->addLayout(historySearchRow);
   historyLayout->addWidget(m_historyToolbar);
 
   m_historyList = new QListWidget;
@@ -969,8 +996,10 @@ MainWindow::MainWindow(itl::CommunicatorClient *client, itl::CallManager *calls,
   m_historyScopeBar = new QWidget(historyPage);
   m_historyScopeBar->setObjectName(QStringLiteral("historyScopeBar"));
   auto *historyScopeLayout = new QHBoxLayout(m_historyScopeBar);
-  historyScopeLayout->setContentsMargins(2, 4, 2, 4);
-  historyScopeLayout->setSpacing(4);
+  // Same gutter and button spacing as the toolbar/list above; bottom edge sits on the
+  // page margin so it lines up with the bottom border of the Contacts list.
+  historyScopeLayout->setContentsMargins(0, 0, 0, 0);
+  historyScopeLayout->setSpacing(6);
   m_historyScopeGroup = new QButtonGroup(this);
   const struct {
     const char *label;
@@ -998,6 +1027,37 @@ MainWindow::MainWindow(itl::CommunicatorClient *client, itl::CallManager *calls,
 
   m_tabBar->addTab(tr("История"));
   m_tabStack->addWidget(historyPage);
+
+  auto *recordingsPage = new QWidget;
+  recordingsPage->setObjectName(QStringLiteral("recordingsPage"));
+  m_recordingsPage = recordingsPage;
+  auto *recordingsLayout = new QVBoxLayout(recordingsPage);
+  recordingsLayout->setContentsMargins(8, 8, 8, 8);
+  recordingsLayout->setSpacing(8);
+
+  m_recordingsToolbar = new QWidget(recordingsPage);
+  m_recordingsToolbar->setObjectName(QStringLiteral("recordingsToolbar"));
+  auto *recordingsToolbarLayout = new QVBoxLayout(m_recordingsToolbar);
+  recordingsToolbarLayout->setContentsMargins(0, 6, 0, 6);
+  recordingsToolbarLayout->setSpacing(8);
+  m_recordingsSearchEdit = new QLineEdit;
+  m_recordingsSearchEdit->setObjectName(QStringLiteral("searchEdit"));
+  m_recordingsSearchEdit->setPlaceholderText(tr("Поиск по словам в расшифровках звонков"));
+  m_recordingsSearchEdit->setClearButtonEnabled(true);
+  recordingsToolbarLayout->addWidget(m_recordingsSearchEdit);
+  recordingsLayout->addWidget(m_recordingsToolbar);
+
+  m_recordingsList = new QListWidget;
+  m_recordingsList->setObjectName(QStringLiteral("recordingsList"));
+  m_recordingsList->setFrameShape(QFrame::NoFrame);
+  m_recordingsList->setSpacing(0);
+  m_recordingsList->setMouseTracking(true);
+  m_recordingsList->viewport()->setMouseTracking(true);
+  applyHistoryListPalette(m_recordingsList, palette());
+  recordingsLayout->addWidget(m_recordingsList, 1);
+
+  m_tabBar->addTab(tr("Записи"));
+  m_tabStack->addWidget(recordingsPage);
 
   auto *footer = new QWidget;
   footer->setObjectName(QStringLiteral("mainFooter"));
@@ -1070,6 +1130,20 @@ MainWindow::MainWindow(itl::CommunicatorClient *client, itl::CallManager *calls,
   connect(m_historyScopeGroup, &QButtonGroup::idClicked, this, &MainWindow::onHistoryScopeChanged);
   connect(m_historyPeriodBtn, &QPushButton::clicked, this, &MainWindow::onHistoryPeriodClicked);
   connect(m_historySearchEdit, &QLineEdit::textChanged, this, &MainWindow::onHistorySearchChanged);
+  connect(m_recordingsSearchEdit, &QLineEdit::textChanged, this, &MainWindow::onRecordingsSearchChanged);
+  connect(m_recordingsList, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *item) {
+    if (item) {
+      openRecordingDialog(item->data(Qt::UserRole).toString());
+    }
+  });
+  connect(m_recordingsList, &QListWidget::currentItemChanged, this, [this](QListWidgetItem *, QListWidgetItem *) {
+    for (int i = 0; i < m_recordingsList->count(); ++i) {
+      auto *listItem = m_recordingsList->item(i);
+      if (auto *row = qobject_cast<HistoryRowWidget *>(m_recordingsList->itemWidget(listItem))) {
+        row->setSelected(listItem == m_recordingsList->currentItem());
+      }
+    }
+  });
   // Do not setCurrentItem on itemEntered — QListWidget scrolls to the current row and
   // "rips" the list to the bottom while the cursor moves down. Hover chrome is in HistoryRowWidget.
   connect(m_historyList, &QListWidget::currentItemChanged, this, [this](QListWidgetItem *, QListWidgetItem *) {
@@ -1301,6 +1375,7 @@ void MainWindow::resizeEvent(QResizeEvent *event)
   for (QWidget *host : {static_cast<QWidget *>(m_menuBar), static_cast<QWidget *>(m_mainHeader),
                         static_cast<QWidget *>(m_mainFooter), static_cast<QWidget *>(m_tabStrip),
                         static_cast<QWidget *>(m_contactsPage), static_cast<QWidget *>(m_historyPage),
+                        static_cast<QWidget *>(m_recordingsPage),
                         static_cast<QWidget *>(m_dialPage)}) {
     syncDimOverlayGeometry(host);
   }
@@ -1400,11 +1475,12 @@ void MainWindow::applyWallpaperOverlay(bool enabled)
   // Lists paint their own Window fill with list opacity on top of that.
   applyDimPanel(m_contactsPage, enabled, alpha);
   applyDimPanel(m_historyPage, enabled, alpha);
+  applyDimPanel(m_recordingsPage, enabled, alpha);
   applyDimPanel(m_dialPage, enabled, alpha);
   if (!enabled) {
     // Solid Window fill on pages. Never WA_OpaquePaintEvent — rows are transparent chrome
     // and that flag skips erase → dial/history ghost under contacts at 100% opacity.
-    for (QWidget *page : {m_contactsPage, m_historyPage, m_dialPage}) {
+    for (QWidget *page : {m_contactsPage, m_historyPage, m_recordingsPage, m_dialPage}) {
       if (!page) {
         continue;
       }
@@ -1414,7 +1490,7 @@ void MainWindow::applyWallpaperOverlay(bool enabled)
     }
   }
 
-  for (QWidget *bar : {m_contactsToolbar, m_historyToolbar, m_historyScopeBar}) {
+  for (QWidget *bar : {m_contactsToolbar, m_historyToolbar, m_historyScopeBar, m_recordingsToolbar}) {
     if (!bar) {
       continue;
     }
@@ -1432,6 +1508,7 @@ void MainWindow::applyWallpaperOverlay(bool enabled)
 
   applySearchEditTransparency(m_searchEdit, enabled, alpha);
   applySearchEditTransparency(m_historySearchEdit, enabled, alpha);
+  applySearchEditTransparency(m_recordingsSearchEdit, enabled, alpha);
 
   if (m_headerName) {
     if (enabled) {
@@ -1460,8 +1537,9 @@ void MainWindow::applyWallpaperOverlay(bool enabled)
 
   applyDimList(m_contactsList, enabled, listAlpha);
   applyDimList(m_historyList, enabled, listAlpha);
+  applyDimList(m_recordingsList, enabled, listAlpha);
 
-  for (QWidget *page : {m_dialPage, m_historyPage, m_contactsPage}) {
+  for (QWidget *page : {m_dialPage, m_historyPage, m_recordingsPage, m_contactsPage}) {
     if (!page) {
       continue;
     }
@@ -1513,9 +1591,12 @@ void MainWindow::applyWallpaperOverlay(bool enabled)
       }
     }
   }
-  if (m_historyList) {
-    for (int i = 0; i < m_historyList->count(); ++i) {
-      if (auto *row = qobject_cast<HistoryRowWidget *>(m_historyList->itemWidget(m_historyList->item(i)))) {
+  for (QListWidget *list : {m_historyList, m_recordingsList}) {
+    if (!list) {
+      continue;
+    }
+    for (int i = 0; i < list->count(); ++i) {
+      if (auto *row = qobject_cast<HistoryRowWidget *>(list->itemWidget(list->item(i)))) {
         row->setPalette(QApplication::palette());
         row->setChromeAlpha(listChromeAlpha);
         row->refreshAppearance();
@@ -1533,12 +1614,14 @@ void MainWindow::applyWallpaperOverlay(bool enabled)
 
   itl::applyNativeScrollBars(m_contactsList);
   itl::applyNativeScrollBars(m_historyList);
+  itl::applyNativeScrollBars(m_recordingsList);
 
   // Page geometry may still be empty during the first opacity change — sync overlays next tick.
   QTimer::singleShot(0, this, [this]() {
     for (QWidget *host : {static_cast<QWidget *>(m_menuBar), static_cast<QWidget *>(m_mainHeader),
                           static_cast<QWidget *>(m_mainFooter), static_cast<QWidget *>(m_tabStrip),
                           static_cast<QWidget *>(m_contactsPage), static_cast<QWidget *>(m_historyPage),
+                          static_cast<QWidget *>(m_recordingsPage),
                           static_cast<QWidget *>(m_dialPage)}) {
       syncDimOverlayGeometry(host);
     }
@@ -1549,19 +1632,22 @@ void MainWindow::applyWallpaperOverlay(bool enabled)
 void MainWindow::refreshTheme()
 {
   itl::setPopupChromeUiOpacity(m_wallpaperActive ? m_client->appSettings().appWallpaperOpacity() : 100);
-  if (m_historyList) {
-    if (!m_wallpaperActive) {
-      applyHistoryListPalette(m_historyList, palette());
+  for (QListWidget *list : {m_historyList, m_recordingsList}) {
+    if (!list) {
+      continue;
     }
-    for (int i = 0; i < m_historyList->count(); ++i) {
-      auto *item = m_historyList->item(i);
-      if (auto *row = qobject_cast<HistoryRowWidget *>(m_historyList->itemWidget(item))) {
+    if (!m_wallpaperActive) {
+      applyHistoryListPalette(list, palette());
+    }
+    for (int i = 0; i < list->count(); ++i) {
+      auto *item = list->item(i);
+      if (auto *row = qobject_cast<HistoryRowWidget *>(list->itemWidget(item))) {
         row->refreshAppearance();
-        row->setSelected(item == m_historyList->currentItem());
+        row->setSelected(item == list->currentItem());
       }
     }
-    m_historyList->update();
-    if (QWidget *viewport = m_historyList->viewport()) {
+    list->update();
+    if (QWidget *viewport = list->viewport()) {
       viewport->update();
     }
   }
@@ -1575,6 +1661,12 @@ void MainWindow::refreshTheme()
   if (m_historyList && !m_wallpaperActive) {
     applyDimList(m_historyList, false, 255);
     if (QWidget *viewport = m_historyList->viewport()) {
+      viewport->update();
+    }
+  }
+  if (m_recordingsList && !m_wallpaperActive) {
+    applyDimList(m_recordingsList, false, 255);
+    if (QWidget *viewport = m_recordingsList->viewport()) {
       viewport->update();
     }
   }
@@ -2152,6 +2244,12 @@ void MainWindow::onHistorySearchChanged(const QString &text)
   rebuildHistoryList();
 }
 
+void MainWindow::onRecordingsSearchChanged(const QString &text)
+{
+  m_recordingsSearch = text.trimmed();
+  rebuildRecordingsList();
+}
+
 void MainWindow::applyLinkButtonStyle(QPushButton *button) const
 {
   if (!button) {
@@ -2216,7 +2314,7 @@ void MainWindow::updateHistoryPeriodLabel()
     break;
   }
   m_historyPeriodBtn->setText(text);
-  applyLinkButtonStyle(m_historyPeriodBtn);
+  applyCheckableFilterButtonStyle(m_historyPeriodBtn, false);
 }
 
 QJsonObject MainWindow::buildHistoryRequest(HistoryScope scope) const
@@ -2255,26 +2353,31 @@ QJsonObject MainWindow::buildHistoryRequest(HistoryScope scope) const
     request.insert(QStringLiteral("inner"), true);
     request.insert(QStringLiteral("owner"), QStringLiteral("my"));
     break;
+  case HistoryScope::Recordings:
+    // Локальные записи, запрос на сервер не нужен.
+    break;
   }
 
-  const QDateTime now = QDateTime::currentDateTimeUtc();
-  QDateTime start = now;
+  // Границы периода считаем по локальному времени пользователя и только
+  // потом переводим в UTC: иначе «сегодня» начиналось бы в 03:00 МСК.
+  const QDateTime nowLocal = QDateTime::currentDateTime();
+  QDateTime startLocal = nowLocal;
   switch (m_historyPeriod) {
   case HistoryPeriod::Today:
-    start = QDateTime(QDate(now.date()), QTime(0, 0), Qt::UTC);
+    startLocal = QDateTime(nowLocal.date(), QTime(0, 0));
     break;
   case HistoryPeriod::Week:
-    start = QDateTime(now.date().addDays(-(now.date().dayOfWeek() - 1)), QTime(0, 0), Qt::UTC);
+    startLocal = QDateTime(nowLocal.date().addDays(-(nowLocal.date().dayOfWeek() - 1)), QTime(0, 0));
     break;
   case HistoryPeriod::Month:
-    start = QDateTime(QDate(now.date().year(), now.date().month(), 1), QTime(0, 0), Qt::UTC);
+    startLocal = QDateTime(QDate(nowLocal.date().year(), nowLocal.date().month(), 1), QTime(0, 0));
     break;
   case HistoryPeriod::AllTime:
-    start = QDateTime(QDate(2000, 1, 1), QTime(0, 0), Qt::UTC);
+    startLocal = QDateTime(QDate(2000, 1, 1), QTime(0, 0));
     break;
   }
-  request.insert(QStringLiteral("start"), start.toString(Qt::ISODateWithMs));
-  request.insert(QStringLiteral("end"), now.toString(Qt::ISODateWithMs));
+  request.insert(QStringLiteral("start"), startLocal.toUTC().toString(Qt::ISODateWithMs));
+  request.insert(QStringLiteral("end"), nowLocal.toUTC().toString(Qt::ISODateWithMs));
 
   if (!m_historySearch.isEmpty()) {
     request.insert(QStringLiteral("search"), QJsonObject{{QStringLiteral("query"), m_historySearch}});
@@ -2285,22 +2388,32 @@ QJsonObject MainWindow::buildHistoryRequest(HistoryScope scope) const
 
 void MainWindow::refreshServerHistory()
 {
+  if (m_historyScope == HistoryScope::Recordings) {
+    m_historyLoading = false;
+    rebuildHistoryList();
+    return;
+  }
   if (m_demoMode || !m_online || m_client->api()->appState() != itl::AppState::Online) {
     return;
   }
 
-  if (m_historyScope == HistoryScope::Company && !m_companyHistory.isEmpty()) {
-    m_historyLoading = false;
-    rebuildHistoryList();
+  // Поиск всегда уходит на сервер с текущим фильтром: закэшированные
+  // списки (Limit: 100) могут не содержать искомый звонок.
+  if (!m_historySearch.isEmpty()) {
+    m_historyRequestScope = m_historyScope;
+    const int requestId = m_client->api()->getHistory(buildHistoryRequest(m_historyScope));
+    if (requestId >= 0) {
+      m_historySearchRequestId = requestId;
+      m_historySearchLoading = true;
+      rebuildHistoryList();
+    } else {
+      m_historySearchLoading = false;
+    }
     return;
   }
 
-  if (m_historyScope == HistoryScope::Internal && !m_internalHistory.isEmpty()) {
-    m_historyLoading = false;
-    rebuildHistoryList();
-    return;
-  }
-
+  // Company/Internal тоже всегда перезапрашиваем с актуальным периодом и
+  // направлением: кэш мог быть загружен prefetch'ем с другими фильтрами.
   m_historyRequestScope = m_historyScope;
   const int requestId = m_client->api()->getHistory(buildHistoryRequest(m_historyRequestScope));
   if (requestId >= 0) {
@@ -2317,7 +2430,7 @@ void MainWindow::prefetchCompanyHistory()
   if (m_demoMode || !m_online || m_client->api()->appState() != itl::AppState::Online) {
     return;
   }
-  if (!m_companyHistory.isEmpty() || m_companyHistoryLoading) {
+  if (!m_companyHistory.isEmpty() || m_companyHistoryLoading || !m_historySearch.isEmpty()) {
     return;
   }
 
@@ -2333,7 +2446,7 @@ void MainWindow::prefetchInternalHistory()
   if (m_demoMode || !m_online || m_client->api()->appState() != itl::AppState::Online) {
     return;
   }
-  if (!m_internalHistory.isEmpty() || m_internalHistoryLoading) {
+  if (!m_internalHistory.isEmpty() || m_internalHistoryLoading || !m_historySearch.isEmpty()) {
     return;
   }
 
@@ -2346,9 +2459,11 @@ void MainWindow::prefetchInternalHistory()
 
 void MainWindow::onServerHistoryLoaded(int requestId, const QJsonObject &response)
 {
-  enum class Bucket { None, Mine, Company, Internal };
+  enum class Bucket { None, Mine, Company, Internal, Search };
   Bucket bucket = Bucket::None;
-  if (requestId == m_companyHistoryRequestId) {
+  if (requestId == m_historySearchRequestId) {
+    bucket = Bucket::Search;
+  } else if (requestId == m_companyHistoryRequestId) {
     bucket = Bucket::Company;
   } else if (requestId == m_internalHistoryRequestId) {
     bucket = Bucket::Internal;
@@ -2382,6 +2497,10 @@ void MainWindow::onServerHistoryLoaded(int requestId, const QJsonObject &respons
       m_historyLoading = false;
       m_historyRequestId = -1;
       break;
+    case Bucket::Search:
+      m_historySearchLoading = false;
+      m_historySearchRequestId = -1;
+      break;
     default:
       break;
     }
@@ -2394,6 +2513,8 @@ void MainWindow::onServerHistoryLoaded(int requestId, const QJsonObject &respons
       m_companyHistory.clear();
     } else if (bucket == Bucket::Internal) {
       m_internalHistory.clear();
+    } else if (bucket == Bucket::Search) {
+      m_historySearchResults.clear();
     } else {
       m_serverHistory.clear();
     }
@@ -2407,8 +2528,19 @@ void MainWindow::onServerHistoryLoaded(int requestId, const QJsonObject &respons
   context.domain = m_client->credentials().domain;
   context.selfPeer = m_selfPeer;
   context.selfLogin = m_client->credentials().login.section(QLatin1Char('@'), 0, 0);
-  const QList<itl::CallHistoryEntry> parsed =
-      itl::parseServerCallHistory(result.value(QStringLiteral("Calls")), context);
+  const QJsonValue callsValue = result.contains(QStringLiteral("Calls"))
+      ? result.value(QStringLiteral("Calls"))
+      : result.value(QStringLiteral("calls"));
+  QList<itl::CallHistoryEntry> parsed = itl::parseServerCallHistory(callsValue, context);
+  // Ответ на inner:true — это уже внутренние звонки; сервер отдаёт их
+  // логинами (user@domain), а не короткими номерами, поэтому помечаем явно,
+  // иначе локальный фильтр «внутренний» их отбросит.
+  if (bucket == Bucket::Internal
+      || (bucket == Bucket::Search && m_historyRequestScope == HistoryScope::Internal)) {
+    for (itl::CallHistoryEntry &entry : parsed) {
+      entry.isInnerCall = true;
+    }
+  }
 
   if (bucket == Bucket::Company) {
     m_companyHistory = parsed;
@@ -2416,6 +2548,9 @@ void MainWindow::onServerHistoryLoaded(int requestId, const QJsonObject &respons
   } else if (bucket == Bucket::Internal) {
     m_internalHistory = parsed;
     qCInfo(lcHistory) << "Internal history loaded:" << parsed.size() << "entries";
+  } else if (bucket == Bucket::Search) {
+    m_historySearchResults = parsed;
+    qCInfo(lcHistory) << "History search loaded:" << parsed.size() << "entries";
   } else {
     m_serverHistory = parsed;
     qCInfo(lcHistory) << "Mine history loaded:" << parsed.size() << "entries";
@@ -2425,20 +2560,71 @@ void MainWindow::onServerHistoryLoaded(int requestId, const QJsonObject &respons
   rebuildHistoryList();
 }
 
+QList<itl::CallHistoryEntry> MainWindow::recordingHistoryEntries() const
+{
+  QString directory = m_client->appSettings().recordingDirectory().trimmed();
+  if (directory.isEmpty()) {
+    directory = itl::AppSettings::defaultRecordingDirectory();
+  }
+  QList<itl::CallHistoryEntry> entries;
+  const QList<itl::RecordingEntry> recordings = itl::listRecordings(directory);
+  for (const itl::RecordingEntry &rec : recordings) {
+    itl::CallHistoryEntry entry;
+    entry.localRecordingPath = rec.primaryAudioPath;
+    entry.peer = rec.primaryAudioPath;
+    entry.displayName = rec.title;
+    entry.startedAtMs = rec.startedAtMs;
+    entry.answered = true;
+    entries.append(entry);
+  }
+  return entries;
+}
+
+void MainWindow::openTranscriptionDialog(const QStringList &preselectFiles,
+                                         bool selectAll, bool autoStart)
+{
+  if (!m_transcriptionDialog) {
+    m_transcriptionDialog = new TranscriptionDialog(m_client, this, preselectFiles,
+                                                    selectAll, autoStart);
+    m_transcriptionDialog->setAttribute(Qt::WA_DeleteOnClose);
+    connect(m_transcriptionDialog, &QDialog::finished, this, [this]() {
+      m_recordingsCacheValid = false;
+      m_recordingsBuiltValid = false;
+      m_transcriptTextCache.clear();
+      rebuildHistoryList();
+      rebuildRecordingsList();
+    });
+  }
+  m_transcriptionDialog->show();
+  m_transcriptionDialog->raise();
+  m_transcriptionDialog->activateWindow();
+}
+
+void MainWindow::openRecordingDialog(const QString &audioPath)
+{
+  if (audioPath.isEmpty() || !QFileInfo::exists(audioPath)) {
+    return;
+  }
+  openTranscriptionDialog({audioPath});
+}
+
 QList<itl::CallHistoryEntry> MainWindow::currentHistoryEntries() const
 {
+  if (m_historyScope == HistoryScope::Recordings) {
+    return recordingHistoryEntries();
+  }
   if (m_demoMode) {
     return m_demoCallHistory;
+  }
+  if (!m_historySearch.isEmpty() && m_online
+      && m_client->api()->appState() == itl::AppState::Online) {
+    return m_historySearchResults;
   }
   if (m_historyScope == HistoryScope::Company) {
     return m_companyHistory;
   }
   if (m_historyScope == HistoryScope::Internal) {
-    if (!m_internalHistory.isEmpty()) {
-      return m_internalHistory;
-    }
-    // Запасной вариант: отбор коротких номеров из истории компании.
-    return m_companyHistory;
+    return m_internalHistory;
   }
   if (m_online && m_client->api()->appState() == itl::AppState::Online && !m_serverHistory.isEmpty()) {
     return m_serverHistory;
@@ -2454,7 +2640,9 @@ QList<itl::CallHistoryEntry> MainWindow::currentHistoryEntries() const
 
 bool MainWindow::historyEntryMatches(const itl::CallHistoryEntry &entry) const
 {
+  const bool isRecording = !entry.localRecordingPath.isEmpty();
   const bool incoming = entry.direction == QStringLiteral("incoming");
+  if (!isRecording) {
   switch (m_historyDir) {
   case HistoryDir::All:
     break;
@@ -2474,7 +2662,9 @@ bool MainWindow::historyEntryMatches(const itl::CallHistoryEntry &entry) const
     }
     break;
   }
+  }
 
+  if (!isRecording) {
   const QString domain = m_client->credentials().domain;
   switch (m_historyScope) {
   case HistoryScope::Mine:
@@ -2487,6 +2677,9 @@ bool MainWindow::historyEntryMatches(const itl::CallHistoryEntry &entry) const
       return false;
     }
     break;
+  case HistoryScope::Recordings:
+    break;
+  }
   }
 
   const QDateTime now = QDateTime::currentDateTime();
@@ -2515,10 +2708,33 @@ bool MainWindow::historyEntryMatches(const itl::CallHistoryEntry &entry) const
   }
 
   if (!m_historySearch.isEmpty()) {
-    const QString name = entry.displayName.isEmpty() ? entry.peer : entry.displayName;
-    if (!name.contains(m_historySearch, Qt::CaseInsensitive)
-        && !entry.peer.contains(m_historySearch, Qt::CaseInsensitive)) {
-      return false;
+    if (isRecording) {
+      const QString name = entry.displayName.isEmpty() ? entry.peer : entry.displayName;
+      bool match = name.contains(m_historySearch, Qt::CaseInsensitive)
+                   || entry.peer.contains(m_historySearch, Qt::CaseInsensitive);
+      if (!match) {
+        const QString txtPath = itl::recordingTranscriptPath(entry.localRecordingPath);
+        QFile txt(txtPath);
+        if (txt.open(QIODevice::ReadOnly)) {
+          match = QString::fromUtf8(txt.readAll()).contains(m_historySearch, Qt::CaseInsensitive);
+        }
+      }
+      if (!match) {
+        return false;
+      }
+    } else {
+      // Онлайн-поиск отдан серверу — повторно отсеивать здесь не нужно
+      // (сервер ищет по полям, которых нет в записи, напр. номерам сквозных звонков).
+      const bool serverSearched = m_online && !m_demoMode
+          && m_client->api()->appState() == itl::AppState::Online;
+      if (!serverSearched) {
+        const QString name = entry.displayName.isEmpty() ? entry.peer : entry.displayName;
+        if (!name.contains(m_historySearch, Qt::CaseInsensitive)
+            && !entry.peer.contains(m_historySearch, Qt::CaseInsensitive)
+            && !entry.employeeInfo.contains(m_historySearch, Qt::CaseInsensitive)) {
+          return false;
+        }
+      }
     }
   }
 
@@ -2530,7 +2746,9 @@ void MainWindow::rebuildHistoryList()
   m_historyList->clear();
   const QList<itl::CallHistoryEntry> history = currentHistoryEntries();
 
-  if ((m_historyLoading || m_companyHistoryLoading || m_internalHistoryLoading) && history.isEmpty()
+  if ((m_historyLoading || m_companyHistoryLoading || m_internalHistoryLoading
+       || m_historySearchLoading)
+      && history.isEmpty()
       && m_online && !m_demoMode) {
     auto *placeholder = new QListWidgetItem(tr("Загрузка истории..."));
     placeholder->setFlags(Qt::NoItemFlags);
@@ -2545,11 +2763,20 @@ void MainWindow::rebuildHistoryList()
     }
     ++shown;
 
+    const bool isRecording = !entry.localRecordingPath.isEmpty();
     const bool incoming = entry.direction == QStringLiteral("incoming");
-    const bool missed = incoming && !entry.answered;
-    const QString arrow = incoming ? QStringLiteral("↙") : QStringLiteral("↗");
+    const bool missed = !isRecording && incoming && !entry.answered;
+    bool recordingTranscribed = false;
+    if (isRecording) {
+      const QFileInfo txtInfo(itl::recordingTranscriptPath(entry.localRecordingPath));
+      recordingTranscribed = txtInfo.exists() && txtInfo.size() > 0;
+    }
+    const QString arrow = isRecording ? QStringLiteral("▶")
+                                      : (incoming ? QStringLiteral("↙") : QStringLiteral("↗"));
     QString arrowColor;
-    if (missed) {
+    if (isRecording) {
+      arrowColor = recordingTranscribed ? QStringLiteral("#27ae60") : QStringLiteral("#7f8c8d");
+    } else if (missed) {
       arrowColor = QStringLiteral("#c0392b");
     } else if (incoming) {
       arrowColor = QStringLiteral("#27ae60");
@@ -2567,7 +2794,9 @@ void MainWindow::rebuildHistoryList()
     const int waitSec = waitMs > 0 ? static_cast<int>((waitMs + 500) / 1000) : 0;
 
     QString status;
-    if (entry.result == QStringLiteral("transferred") && !entry.transferTo.isEmpty()) {
+    if (isRecording) {
+      status = recordingTranscribed ? tr("есть расшифровка") : tr("нет расшифровки");
+    } else if (entry.result == QStringLiteral("transferred") && !entry.transferTo.isEmpty()) {
       status = tr("переведён на %1").arg(entry.transferTo);
     } else if (entry.answered && entry.durationSec > 0) {
       status = tr("%1 сек.").arg(entry.durationSec);
@@ -2583,12 +2812,14 @@ void MainWindow::rebuildHistoryList()
     const QString firstLine = name;
 
     QStringList detailParts;
-    if (!entry.displayName.isEmpty() && entry.displayName != entry.peer && !entry.peer.isEmpty()) {
-      detailParts.append(entry.peer);
-    } else if (m_historyScope == HistoryScope::Company && !entry.employeeInfo.isEmpty()) {
-      detailParts.append(entry.employeeInfo);
+    if (!isRecording) {
+      if (!entry.displayName.isEmpty() && entry.displayName != entry.peer && !entry.peer.isEmpty()) {
+        detailParts.append(entry.peer);
+      } else if (m_historyScope == HistoryScope::Company && !entry.employeeInfo.isEmpty()) {
+        detailParts.append(entry.employeeInfo);
+      }
     }
-    if (waitSec > 0) {
+    if (!isRecording && waitSec > 0) {
       detailParts.append(tr("ждал: %1 сек.").arg(waitSec));
     }
     if (!status.isEmpty()) {
@@ -2601,17 +2832,28 @@ void MainWindow::rebuildHistoryList()
     rowWidget->setChromeAlpha(m_wallpaperActive
                                   ? wallpaperAlphaFromOpacity(m_client->appSettings().appWallpaperListOpacity())
                                   : 255);
-    connect(rowWidget, &HistoryRowWidget::callRequested, this, &MainWindow::onCallFromRow);
-    connect(rowWidget, &HistoryRowWidget::chatRequested, this, &MainWindow::onChatFromRow);
-    connect(rowWidget, &HistoryRowWidget::notesRequested, this, [this](const QString &peer) {
-      for (int i = 0; i < m_historyList->count(); ++i) {
-        auto *listItem = m_historyList->item(i);
-        if (listItem && listItem->data(Qt::UserRole).toString() == peer) {
-          onHistoryItemActivated(listItem);
-          return;
+    if (isRecording) {
+      const QString recordingPath = entry.localRecordingPath;
+      rowWidget->setRecordingMode(true);
+      connect(rowWidget, &HistoryRowWidget::callRequested, this,
+              [this, recordingPath](const QString &) { openRecordingDialog(recordingPath); });
+      connect(rowWidget, &HistoryRowWidget::chatRequested, this,
+              [this, recordingPath](const QString &) { openRecordingDialog(recordingPath); });
+      connect(rowWidget, &HistoryRowWidget::notesRequested, this,
+              [this, recordingPath](const QString &) { openRecordingDialog(recordingPath); });
+    } else {
+      connect(rowWidget, &HistoryRowWidget::callRequested, this, &MainWindow::onCallFromRow);
+      connect(rowWidget, &HistoryRowWidget::chatRequested, this, &MainWindow::onChatFromRow);
+      connect(rowWidget, &HistoryRowWidget::notesRequested, this, [this](const QString &peer) {
+        for (int i = 0; i < m_historyList->count(); ++i) {
+          auto *listItem = m_historyList->item(i);
+          if (listItem && listItem->data(Qt::UserRole).toString() == peer) {
+            onHistoryItemActivated(listItem);
+            return;
+          }
         }
-      }
-    });
+      });
+    }
     connect(rowWidget, &HistoryRowWidget::copyNumberRequested, this, [](const QString &number) {
       QApplication::clipboard()->setText(number);
     });
@@ -2655,6 +2897,154 @@ void MainWindow::rebuildHistoryList()
       }
     }
   }
+}
+
+void MainWindow::rebuildRecordingsList()
+{
+  if (!m_recordingsList) {
+    return;
+  }
+
+  QString directory = m_client->appSettings().recordingDirectory().trimmed();
+  if (directory.isEmpty()) {
+    directory = itl::AppSettings::defaultRecordingDirectory();
+  }
+  const qint64 dirMtimeMs = QFileInfo(directory).lastModified().toMSecsSinceEpoch();
+  if (m_recordingsBuiltValid
+      && m_recordingsBuiltDirectory == directory
+      && m_recordingsBuiltDirMtimeMs == dirMtimeMs
+      && m_recordingsBuiltSearch == m_recordingsSearch) {
+    return;
+  }
+
+  if (!m_recordingsCacheValid
+      || m_recordingsCacheDirectory != directory
+      || m_recordingsCacheDirMtimeMs != dirMtimeMs) {
+    m_recordingsCache = itl::listRecordings(directory);
+    m_recordingsCacheDirectory = directory;
+    m_recordingsCacheDirMtimeMs = dirMtimeMs;
+    m_recordingsCacheValid = true;
+    m_transcriptTextCache.clear();
+  }
+
+  ++m_recordingsBuildGeneration;
+  const int generation = m_recordingsBuildGeneration;
+  m_recordingsBuiltValid = false;
+  m_recordingsBuiltDirectory = directory;
+  m_recordingsBuiltDirMtimeMs = dirMtimeMs;
+  m_recordingsBuiltSearch = m_recordingsSearch;
+  m_recordingsPending.clear();
+  m_recordingsPendingIndex = 0;
+  m_recordingsList->clear();
+
+  const QString needle = m_recordingsSearch;
+  m_recordingsPending.reserve(m_recordingsCache.size());
+  for (const itl::RecordingEntry &rec : m_recordingsCache) {
+    if (!needle.isEmpty()) {
+      bool match = rec.title.contains(needle, Qt::CaseInsensitive)
+                   || rec.primaryAudioPath.contains(needle, Qt::CaseInsensitive);
+      if (!match && !rec.transcriptPath.isEmpty()) {
+        auto it = m_transcriptTextCache.constFind(rec.transcriptPath);
+        QString text;
+        if (it != m_transcriptTextCache.constEnd()) {
+          text = it.value();
+        } else if (QFileInfo::exists(rec.transcriptPath)) {
+          QFile txt(rec.transcriptPath);
+          if (txt.open(QIODevice::ReadOnly)) {
+            text = QString::fromUtf8(txt.readAll());
+          }
+          m_transcriptTextCache.insert(rec.transcriptPath, text);
+        }
+        match = text.contains(needle, Qt::CaseInsensitive);
+      }
+      if (!match) {
+        continue;
+      }
+    }
+    m_recordingsPending.append(rec);
+  }
+
+  if (m_recordingsPending.isEmpty()) {
+    auto *placeholder = new QListWidgetItem(m_recordingsCache.isEmpty()
+                                                ? tr("Записей звонков нет")
+                                                : tr("Нет записей по запросу"));
+    placeholder->setFlags(Qt::NoItemFlags);
+    m_recordingsList->addItem(placeholder);
+    m_recordingsBuiltValid = true;
+    return;
+  }
+
+  QTimer::singleShot(0, this, [this, generation]() {
+    appendRecordingsChunk(generation);
+  });
+}
+
+void MainWindow::appendRecordingsChunk(int generation)
+{
+  if (!m_recordingsList || generation != m_recordingsBuildGeneration) {
+    return;
+  }
+  constexpr int kChunk = 25;
+  const int end = qMin(m_recordingsPendingIndex + kChunk, m_recordingsPending.size());
+  const int alpha = wallpaperAlphaFromOpacity(m_client->appSettings().appWallpaperListOpacity());
+  for (int i = m_recordingsPendingIndex; i < end; ++i) {
+    const itl::RecordingEntry &rec = m_recordingsPending.at(i);
+    const QFileInfo txtInfo(rec.transcriptPath);
+    const bool hasTranscriptFile = txtInfo.exists();
+    const bool transcribed = hasTranscriptFile && txtInfo.size() > 0;
+    const QString arrow = QStringLiteral("▶");
+    const QString arrowColor = transcribed ? QStringLiteral("#27ae60") : QStringLiteral("#7f8c8d");
+    const QString status = transcribed
+        ? tr("есть расшифровка")
+        : (hasTranscriptFile ? tr("расшифровка пуста") : tr("нет расшифровки"));
+    const QString name = rec.title.isEmpty() ? rec.primaryAudioPath : rec.title;
+    auto *rowWidget = new HistoryRowWidget(rec.primaryAudioPath, name, name, status,
+                                           formatHistoryWhen(rec.startedAtMs),
+                                           arrow, arrowColor, false);
+    rowWidget->setChromeAlpha(m_wallpaperActive ? alpha : 255);
+    rowWidget->setRecordingMode(true);
+    const QString recordingPath = rec.primaryAudioPath;
+    connect(rowWidget, &HistoryRowWidget::callRequested, this,
+            [this, recordingPath](const QString &) { openRecordingDialog(recordingPath); });
+    connect(rowWidget, &HistoryRowWidget::chatRequested, this,
+            [this, recordingPath](const QString &) { openRecordingDialog(recordingPath); });
+    connect(rowWidget, &HistoryRowWidget::notesRequested, this,
+            [this, recordingPath](const QString &) { openRecordingDialog(recordingPath); });
+    connect(rowWidget, &HistoryRowWidget::copyNumberRequested, this, [](const QString &number) {
+      QApplication::clipboard()->setText(number);
+    });
+    auto *item = new QListWidgetItem;
+    item->setData(Qt::UserRole, recordingPath);
+    item->setData(Qt::UserRole + 1, name);
+    rowWidget->setFixedHeight(56);
+    item->setSizeHint(QSize(0, 56));
+    m_recordingsList->addItem(item);
+    m_recordingsList->setItemWidget(item, rowWidget);
+  }
+  m_recordingsPendingIndex = end;
+
+  if (m_recordingsPendingIndex >= m_recordingsPending.size()) {
+    m_recordingsPending.clear();
+    m_recordingsPendingIndex = 0;
+    m_recordingsBuiltValid = true;
+    if (m_wallpaperActive) {
+      applyDimList(m_recordingsList, true, alpha);
+    } else {
+      applyDimList(m_recordingsList, false, 255);
+    }
+    syncDimOverlayGeometry(m_recordingsPage);
+    for (int i = 0; i < m_recordingsList->count(); ++i) {
+      if (auto *row = qobject_cast<HistoryRowWidget *>(
+              m_recordingsList->itemWidget(m_recordingsList->item(i)))) {
+        row->setChromeAlpha(m_wallpaperActive ? alpha : 255);
+        row->refreshAppearance();
+      }
+    }
+    return;
+  }
+  QTimer::singleShot(0, this, [this, generation]() {
+    appendRecordingsChunk(generation);
+  });
 }
 
 void MainWindow::runHistorySelfTest()
@@ -2818,6 +3208,10 @@ void MainWindow::onHistoryItemActivated(QListWidgetItem *item)
 
   const QString peer = item->data(Qt::UserRole).toString();
   if (peer.isEmpty()) {
+    return;
+  }
+  if (m_historyScope == HistoryScope::Recordings) {
+    openRecordingDialog(peer);
     return;
   }
 
@@ -3231,6 +3625,13 @@ void MainWindow::onLogout()
 
 void MainWindow::onSettings()
 {
+  if (m_settingsDialog) {
+    m_settingsDialog->show();
+    m_settingsDialog->raise();
+    m_settingsDialog->activateWindow();
+    return;
+  }
+
   QHash<QString, QString> sharePeers;
   for (auto it = m_contacts.cbegin(); it != m_contacts.cend(); ++it) {
     if (it.value().isSelf) {
@@ -3243,26 +3644,44 @@ void MainWindow::onSettings()
     sharePeers.insert(it.key(), name);
   }
 
-  SettingsDialog dlg(m_client, m_calls, m_selfName, sharePeers, m_selfPeer, this);
-  const int result = dlg.exec();
-  m_messageNotify->applySettings(&m_client->appSettings());
-  if (result == QDialog::Accepted) {
-    const QString newName = dlg.displayName();
-    if (!newName.isEmpty() && newName != m_selfName) {
-      m_selfName = newName;
-      m_headerName->setText(m_selfName);
-      m_headerAvatar->setLetter(m_selfName.left(1).toUpper());
+  // Modeless settings window: calls, chat and the main window stay usable while
+  // settings are open (and while transcription runs from the Запись tab).
+  auto *dlg = new SettingsDialog(m_client, m_calls, m_selfName, sharePeers, m_selfPeer, this);
+  m_settingsDialog = dlg;
+  dlg->setAttribute(Qt::WA_DeleteOnClose);
+  dlg->setModal(false);
+  dlg->setWindowModality(Qt::NonModal);
+
+  connect(dlg, &SettingsDialog::transcribeAllRequested, this, [this]() {
+    QTimer::singleShot(0, this, [this]() {
+      openTranscriptionDialog({}, /*selectAll=*/true, /*autoStart=*/true);
+    });
+  });
+
+  connect(dlg, &QDialog::finished, this, [this, dlg](int result) {
+    m_messageNotify->applySettings(&m_client->appSettings());
+    if (result == QDialog::Accepted) {
+      const QString newName = dlg->displayName();
+      if (!newName.isEmpty() && newName != m_selfName) {
+        m_selfName = newName;
+        m_headerName->setText(m_selfName);
+        m_headerAvatar->setLetter(m_selfName.left(1).toUpper());
+      }
+      m_headerAvatar->refreshFromSettings();
+      if (m_online) {
+        syncSelfOscShareProfile();
+        refreshColorAdvertisementPeers();
+        m_client->chat()->sendColorAdvertisement(m_client->appSettings().profileAvatarColor());
+      }
+      refreshWallpaper();
+    } else if (result == 3) {
+      onLogin();
     }
-    m_headerAvatar->refreshFromSettings();
-    if (m_online) {
-      syncSelfOscShareProfile();
-      refreshColorAdvertisementPeers();
-      m_client->chat()->sendColorAdvertisement(m_client->appSettings().profileAvatarColor());
-    }
-    refreshWallpaper();
-  } else if (result == 3) {
-    onLogin();
-  }
+  });
+
+  dlg->show();
+  dlg->raise();
+  dlg->activateWindow();
 }
 
 void MainWindow::applyContactViewSettings()

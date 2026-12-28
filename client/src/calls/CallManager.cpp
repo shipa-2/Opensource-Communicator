@@ -32,6 +32,39 @@ uint32_t randomSsrc()
   return static_cast<uint32_t>(QUuid::createUuid().data1);
 }
 
+// First "a=<name>:" attribute value, empty if absent.
+QString sdpAttribute(const QString &sdp, const QString &name)
+{
+  const QString prefix = QStringLiteral("a=%1:").arg(name);
+  const int start = sdp.indexOf(prefix);
+  if (start < 0) {
+    return {};
+  }
+  const int valueBegin = start + prefix.size();
+  const int valueEnd = sdp.indexOf(QLatin1Char('\n'), valueBegin);
+  QString value = valueEnd < 0 ? sdp.mid(valueBegin) : sdp.mid(valueBegin, valueEnd - valueBegin);
+  if (value.endsWith(QLatin1Char('\r'))) {
+    value.chop(1);
+  }
+  return value;
+}
+
+// libdatachannel has no ICE/DTLS restart support: a re-offer that changes the
+// DTLS fingerprint or ICE credentials means the gateway rebuilt its media
+// context. Applying it to the live PeerConnection keeps stale SRTP keys and
+// every inbound packet then fails authentication (silence on our side).
+bool sdpMediaRestarted(const QString &applied, const QString &next)
+{
+  return sdpAttribute(applied, QStringLiteral("fingerprint"))
+             != sdpAttribute(next, QStringLiteral("fingerprint"))
+         || sdpAttribute(applied, QStringLiteral("ice-ufrag"))
+                != sdpAttribute(next, QStringLiteral("ice-ufrag"))
+         || sdpAttribute(applied, QStringLiteral("ice-pwd"))
+                != sdpAttribute(next, QStringLiteral("ice-pwd"))
+         || sdpAttribute(applied, QStringLiteral("candidate"))
+                != sdpAttribute(next, QStringLiteral("candidate"));
+}
+
 } // namespace
 
 CallManager::CallManager(WsApiClient *api, AppSettings *settings, QObject *parent)
@@ -39,8 +72,22 @@ CallManager::CallManager(WsApiClient *api, AppSettings *settings, QObject *paren
     , m_api(api)
     , m_settings(settings)
 {
-  rtc::InitLogger(rtc::LogLevel::Warning, [](rtc::LogLevel level, std::string message) {
+  rtc::InitLogger(rtc::LogLevel::Warning, [this](rtc::LogLevel level, std::string message) {
     itl::SessionLog::addRtcLine(static_cast<int>(level), message.c_str());
+    // The gateway sometimes rotates its media context without changing the
+    // static fingerprint or ICE creds; recover once SRTP auth fails for ~2s.
+    if (m_activeLeg.isEmpty()
+        || message.find("failed authentication checks") == std::string::npos) {
+      return;
+    }
+    const QString leg = m_activeLeg;
+    QMetaObject::invokeMethod(this, [this, leg]() {
+      const int hits = m_srtpAuthFailureHits.value(leg) + 1;
+      m_srtpAuthFailureHits.insert(leg, hits);
+      if (hits >= 2) {
+        rebuildPeerForMediaRestart(leg, QStringLiteral("SRTP authentication failures"));
+      }
+    }, Qt::QueuedConnection);
   });
   applySettings();
 
@@ -206,6 +253,25 @@ void CallManager::updateHoldStateFromSdp(const QString &leg, const QString &sdp,
   }
   const QString detail = hold ? QStringLiteral("remote") : QString();
   emit callStateChanged(leg, hold ? QStringLiteral("hold") : QStringLiteral("resumed"), detail);
+}
+
+void CallManager::rebuildPeerForMediaRestart(const QString &leg, const QString &reason)
+{
+  if (!m_calls.contains(leg) || m_mediaRebuildLegs.contains(leg)) {
+    return;
+  }
+  CallSession &session = m_calls[leg];
+  if (!session.connected || session.onHold) {
+    return;
+  }
+
+  m_mediaRebuildLegs.insert(leg);
+  qCInfo(lcCall) << "Rebuilding PeerConnection for" << leg << "reason:" << reason;
+  releasePeer(leg);
+  if (session.videoCall) {
+    session.sendVideo = startVideoCapture(leg);
+  }
+  beginNegotiation(leg, false, false);
 }
 
 void CallManager::answerRemoteUpdate(const QString &leg)
@@ -990,10 +1056,15 @@ void CallManager::sendLocalSdp(const QString &leg)
   ctx.sdpSent = true;
   cancelPublishFallback(leg);
 
-  if (session.incoming) {
+  if (session.incoming && !session.connected) {
     qCInfo(lcCall) << "Sending AcceptCall for" << leg << "sdpBytes:" << session.localSdp.size();
     m_api->acceptCall(leg, session.localSdp);
     emit callStateChanged(leg, QStringLiteral("accepting"), session.peer);
+  } else if (session.incoming) {
+    // Answer on a rebuilt PeerConnection after a gateway media restart.
+    qCInfo(lcCall) << "Sending AcceptUpdate (rebuilt pc) for" << leg
+                   << "sdpBytes:" << session.localSdp.size();
+    m_api->acceptUpdate(leg, session.localSdp);
   } else if (session.phase == CallPhase::Negotiating) {
     m_api->startCall(leg, session.peer, session.localSdp, {}, session.conference);
     startRingback();
@@ -1281,6 +1352,8 @@ void CallManager::teardownCall(const QString &leg)
   releasePeer(leg);
   m_calls.remove(leg);
   m_recordingNames.remove(leg);
+  m_srtpAuthFailureHits.remove(leg);
+  m_mediaRebuildLegs.remove(leg);
   if (m_remoteAudioStartedLeg == leg) {
     m_remoteAudioStartedLeg.clear();
   }
@@ -1416,6 +1489,21 @@ void CallManager::handleServerCallEvent(const QString &leg, const QString &what,
     qCInfo(lcCall) << "Call" << what << "for" << leg << "sdpBytes:" << newSdp.size()
                    << "hold:" << isSdpMediaOnHold(newSdp);
     updateHoldStateFromSdp(leg, newSdp, remoteInitiated);
+    if (sdpType == SdpType::Offer && session.connected
+        && (!m_peers.contains(leg)
+            || sdpMediaRestarted(m_peers[leg].appliedRemoteSdp, newSdp))) {
+      // Gateway restarted its media context. Rebuild the PeerConnection: a
+      // fresh DTLS handshake gets SRTP keys that match.
+      if (m_peers.contains(leg)) {
+        qCInfo(lcCall) << "Media offer changed for" << leg
+                       << "oldUfrag:" << sdpAttribute(m_peers[leg].appliedRemoteSdp, QStringLiteral("ice-ufrag"))
+                       << "newUfrag:" << sdpAttribute(newSdp, QStringLiteral("ice-ufrag"))
+                       << "oldCand:" << sdpAttribute(m_peers[leg].appliedRemoteSdp, QStringLiteral("candidate"))
+                       << "newCand:" << sdpAttribute(newSdp, QStringLiteral("candidate"));
+      }
+      rebuildPeerForMediaRestart(leg, QStringLiteral("media offer restart"));
+      return;
+    }
     applyRemoteSdp(leg, newSdp, sdpType, true);
     if (sdpType == SdpType::Offer && session.connected) {
       answerRemoteUpdate(leg);

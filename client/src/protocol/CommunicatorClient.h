@@ -8,6 +8,7 @@
 #include <QList>
 #include <QObject>
 #include <QSettings>
+#include <QTimer>
 
 namespace itl {
 
@@ -96,7 +97,9 @@ private:
     QList<LoginCredentials> m_savedAccounts;
     AppSettings m_appSettings;
     QSettings m_settings;
+    QTimer m_reconnectTimer;
     bool m_demoMode = false;
+    bool m_manualLogout = false;
     bool m_rememberMe = true;
     bool m_serverVideoEnabled = false;
 };

@@ -24,6 +24,7 @@ struct CallHistoryEntry {
     QString fromAddr; // нормализованный From/FromExt
     QString toAddr;   // нормализованный To/ToExt
     bool isInnerCall = false; // CallType == inner с сервера
+    QString localRecordingPath; // локальный файл записи для вкладки «Записи»
 };
 
 class UserDataStore : public QObject {

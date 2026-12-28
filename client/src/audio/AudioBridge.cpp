@@ -180,6 +180,11 @@ bool AudioBridge::start()
   m_source = new QAudioSource(inputDevice, inFormat, this);
   m_sink = new QAudioSink(outputDevice, outFormat, this);
   m_sink->setBufferSize(sampleRate * outFormat.channelCount() * static_cast<int>(sizeof(qint16)) / 10);
+  connect(m_sink, &QAudioSink::stateChanged, this, [this](QAudio::State state) {
+    if (state == QAudio::StoppedState) {
+      m_output = nullptr;
+    }
+  });
 
   m_input = m_source->start();
   m_output = m_sink->start();
@@ -338,7 +343,7 @@ void AudioBridge::mixDtmfIntoFrame(QByteArray &frame)
 
 void AudioBridge::playLocalSidetone(const QByteArray &monoFrame)
 {
-  if (!m_output || !m_sink || monoFrame.isEmpty()) {
+  if (!m_output || !m_sink || m_sink->state() == QAudio::StoppedState || monoFrame.isEmpty()) {
     return;
   }
 
@@ -421,7 +426,7 @@ QByteArray AudioBridge::encodeOpusFrame(const QByteArray &pcm)
 
 void AudioBridge::decodeAndPlayOpus(const QByteArray &opus)
 {
-  if (!m_decoder || !m_output || opus.isEmpty()) {
+  if (!m_decoder || !m_output || !m_sink || m_sink->state() == QAudio::StoppedState || opus.isEmpty()) {
     return;
   }
 

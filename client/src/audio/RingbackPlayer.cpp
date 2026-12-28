@@ -77,6 +77,13 @@ void RingbackPlayer::startBuiltin()
 
   m_sink = new QAudioSink(outputDevice, format, this);
   m_sink->setBufferSize(sampleRate * 2 * static_cast<int>(sizeof(qint16)) / 10);
+  // QAudioSink may free its internal QIODevice on backend restart/cork;
+  // drop the cached pointer before the next timer tick touches freed memory.
+  connect(m_sink, &QAudioSink::stateChanged, this, [this](QAudio::State state) {
+    if (state == QAudio::StoppedState) {
+      m_output = nullptr;
+    }
+  });
   m_output = m_sink->start();
   if (!m_output) {
     stopBuiltin();
@@ -97,7 +104,7 @@ void RingbackPlayer::startBuiltin()
 
 void RingbackPlayer::tick()
 {
-  if (!m_output) {
+  if (!m_output || !m_sink || m_sink->state() == QAudio::StoppedState) {
     return;
   }
 

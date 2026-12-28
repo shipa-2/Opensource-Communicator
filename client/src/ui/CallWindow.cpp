@@ -158,15 +158,14 @@ CallAvatarWidget *callAvatarWidget(QWidget *widget)
 }
 
 // Extracts a phone number suitable for tg://resolve. Peers like
-// "701@pbx.example.com" (internal SIP addresses) yield nothing.
+// "701@pbx.example.com" (internal SIP addresses) yield nothing because
+// the local part is too short; "79991234567@pbx.example.com" yields the digits.
 QString telegramPhoneForPeer(const QString &peer)
 {
-  if (peer.contains(QLatin1Char('@'))) {
-    return {};
-  }
   QString digits;
-  digits.reserve(peer.size());
-  for (const QChar ch : peer) {
+  const QString localPart = peer.section(QLatin1Char('@'), 0, 0);
+  digits.reserve(localPart.size());
+  for (const QChar ch : localPart) {
     if (ch.isDigit()) {
       digits.append(ch);
     }

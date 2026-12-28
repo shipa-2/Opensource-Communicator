@@ -44,6 +44,18 @@ CommunicatorClient::CommunicatorClient(QObject *parent)
     }
   });
 
+  m_reconnectTimer.setInterval(20000);
+  m_reconnectTimer.setSingleShot(true);
+  connect(&m_reconnectTimer, &QTimer::timeout, this, [this]() {
+    if (m_demoMode || m_manualLogout || m_credentials.login.isEmpty()
+        || m_api.appState() == AppState::Connecting) {
+      return;
+    }
+    qCInfo(lcClient) << "Auto-reconnecting after connection failure";
+    emit statusMessage(tr("Повторное подключение..."));
+    reconnectSession();
+  });
+
   m_chat->setUserDataStore(&m_appSettings.userData());
 }
 
@@ -230,6 +242,8 @@ void CommunicatorClient::login()
   if (m_demoMode) {
     return;
   }
+  m_manualLogout = false;
+  m_reconnectTimer.stop();
 
   if (m_credentials.login.size() <= 2) {
     emit statusMessage(tr("Укажите логин и домен"));
@@ -293,6 +307,8 @@ void CommunicatorClient::reconnectSession()
 
 void CommunicatorClient::logout()
 {
+  m_manualLogout = true;
+  m_reconnectTimer.stop();
   if (m_demoMode) {
     leaveDemoMode();
     return;
@@ -361,6 +377,7 @@ void CommunicatorClient::onAuthResult(bool success, const QJsonObject &payload)
     return;
   }
 
+  m_reconnectTimer.stop();
   saveSettings();
   if (m_rememberMe) {
     rememberAccount(m_credentials);
@@ -488,6 +505,11 @@ void CommunicatorClient::onConnectionFailed(const QString &error)
   qCWarning(lcClient) << "Connection failed:" << error;
   emit statusMessage(tr("Ошибка соединения: %1").arg(error));
   emit stateChanged(AppState::Offline);
+  if (!m_demoMode && !m_manualLogout && error != QStringLiteral("ssoReconnect")
+      && !m_credentials.login.isEmpty()) {
+    qCInfo(lcClient) << "Scheduling reconnect in 20s";
+    m_reconnectTimer.start();
+  }
 }
 
 void CommunicatorClient::onConnectionClosed(const QString &reason)
@@ -496,6 +518,11 @@ void CommunicatorClient::onConnectionClosed(const QString &reason)
   m_addressBook->clear();
   emit statusMessage(tr("Соединение закрыто: %1").arg(reason));
   emit stateChanged(AppState::Offline);
+  if (!m_demoMode && !m_manualLogout && reason != QStringLiteral("bye")
+      && !m_credentials.login.isEmpty()) {
+    qCInfo(lcClient) << "Scheduling reconnect in 20s (closed:" << reason << ")";
+    m_reconnectTimer.start();
+  }
 }
 
 } // namespace itl

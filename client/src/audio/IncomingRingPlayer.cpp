@@ -75,6 +75,11 @@ void IncomingRingPlayer::startBuiltin()
   }
 
   m_sink = new QAudioSink(outputDevice, format, this);
+  connect(m_sink, &QAudioSink::stateChanged, this, [this](QAudio::State state) {
+    if (state == QAudio::StoppedState) {
+      m_output = nullptr;
+    }
+  });
   m_output = m_sink->start();
   if (!m_output) {
     stopBuiltin();
@@ -93,7 +98,7 @@ void IncomingRingPlayer::startBuiltin()
 
 void IncomingRingPlayer::tickBuiltin()
 {
-  if (!m_output) {
+  if (!m_output || !m_sink || m_sink->state() == QAudio::StoppedState) {
     return;
   }
 

@@ -670,7 +670,7 @@ void ContactRowWidget::paintEvent(QPaintEvent *event)
 
   const QColor accent = QApplication::palette().color(QPalette::Highlight);
   const qreal margin = 2.0;
-  const qreal radius = 6.0;
+  const qreal radius = 4.0;
   const QRectF frame = QRectF(rect()).adjusted(margin, margin, -margin, -margin);
 
   if (drawChrome) {

@@ -30,6 +30,7 @@ if(UNIX AND NOT APPLE)
     find_package(Qt6 REQUIRED COMPONENTS DBus)
 endif()
 find_package(OpenSSL REQUIRED)
+find_package(ZLIB REQUIRED)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(OPUS REQUIRED opus)
@@ -148,6 +149,12 @@ add_executable(opensource-communicator
     src/ui/NativeScrollBars.h
     src/ui/StyleHelper.cpp
     src/ui/StyleHelper.h
+    src/asr/TinyAsrModels.cpp
+    src/asr/TinyAsrModels.h
+    src/asr/TinyAsrTranscriber.cpp
+    src/asr/TinyAsrTranscriber.h
+    src/ui/TranscriptionDialog.cpp
+    src/ui/TranscriptionDialog.h
     src/ui/ThemeHelper.cpp
     src/ui/ThemeHelper.h
 )
@@ -168,7 +175,50 @@ target_link_libraries(opensource-communicator PRIVATE
     ${DATACHANNEL_LIB}
     ${OPUS_LIBRARIES}
     ${OPENH264_LIBRARIES}
+    ZLIB::ZLIB
 )
+
+option(OSC_WITH_TINYASR "Build TinyASR speech recognition (requires Rust/cargo)" ON)
+if(OSC_WITH_TINYASR)
+    find_program(CARGO_EXECUTABLE cargo)
+    if(CARGO_EXECUTABLE)
+        set(TINYASR_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/tinyasr")
+        set(TINYASR_TARGET_DIR "${CMAKE_BINARY_DIR}/tinyasr-target")
+        if(WIN32)
+            set(TINYASR_LIBRARY "${TINYASR_TARGET_DIR}/release/tinyasr.lib")
+        else()
+            set(TINYASR_LIBRARY "${TINYASR_TARGET_DIR}/release/libtinyasr.a")
+        endif()
+        file(GLOB_RECURSE TINYASR_RUST_SOURCES CONFIGURE_DEPENDS
+            "${TINYASR_DIR}/src/*.rs" "${TINYASR_DIR}/Cargo.toml")
+        add_custom_command(
+            OUTPUT "${TINYASR_LIBRARY}"
+            COMMAND "${CARGO_EXECUTABLE}" build --release --features c-api
+                    --manifest-path "${TINYASR_DIR}/Cargo.toml"
+                    --target-dir "${TINYASR_TARGET_DIR}"
+            DEPENDS ${TINYASR_RUST_SOURCES}
+            WORKING_DIRECTORY "${TINYASR_DIR}"
+            COMMENT "Building TinyASR static library"
+            VERBATIM
+        )
+        add_custom_target(tinyasr_build DEPENDS "${TINYASR_LIBRARY}")
+        add_library(tinyasr STATIC IMPORTED GLOBAL)
+        set_target_properties(tinyasr PROPERTIES IMPORTED_LOCATION "${TINYASR_LIBRARY}")
+        add_dependencies(tinyasr tinyasr_build)
+        find_package(Threads REQUIRED)
+        target_compile_definitions(opensource-communicator PRIVATE OSC_HAVE_TINYASR=1)
+        target_include_directories(opensource-communicator PRIVATE "${TINYASR_DIR}/include")
+        target_link_libraries(opensource-communicator PRIVATE tinyasr Threads::Threads)
+        if(WIN32)
+            target_link_libraries(opensource-communicator PRIVATE userenv bcrypt ntdll advapi32)
+        else()
+            target_link_libraries(opensource-communicator PRIVATE ${CMAKE_DL_LIBS} m)
+        endif()
+        message(STATUS "TinyASR: enabled (cargo: ${CARGO_EXECUTABLE})")
+    else()
+        message(STATUS "TinyASR: cargo not found, speech recognition disabled")
+    endif()
+endif()
 
 if(UNIX AND NOT APPLE)
     target_link_libraries(opensource-communicator PRIVATE Qt6::DBus)

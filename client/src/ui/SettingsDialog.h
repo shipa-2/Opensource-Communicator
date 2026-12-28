@@ -29,6 +29,9 @@ public:
     ~SettingsDialog() override;
     QString displayName() const;
 
+signals:
+    void transcribeAllRequested();
+
 private slots:
     void onBrowseRingback();
     void onBrowseIncoming();
