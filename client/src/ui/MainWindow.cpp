@@ -5,6 +5,7 @@
 #include "DialKeypadWidget.h"
 #include "TransferDialog.h"
 #include "TranscriptionDialog.h"
+#include "asr/TinyAsrModels.h"
 #include "asr/TinyAsrTranscriber.h"
 #include "ContactRowWidget.h"
 #include "HistoryRowWidget.h"
@@ -32,6 +33,7 @@
 #include "ui/StyleHelper.h"
 #include "ui/ThemeHelper.h"
 #include "ui/VideoSourceDialog.h"
+#include "video/P2pVideoManager.h"
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QLabel>
@@ -46,6 +48,7 @@
 #include <QPainterPath>
 #include <QRegion>
 #include <QStyleOptionButton>
+#include <QStylePainter>
 #include <QRegularExpression>
 #include <QDir>
 #include <QFile>
@@ -60,6 +63,8 @@
 #include <QHBoxLayout>
 #include <QMenu>
 #include <QMessageBox>
+#include <QSettings>
+#include <QThread>
 #include <QStyle>
 #include <QTabBar>
 #include <QTextStream>
@@ -541,6 +546,71 @@ void applyNativePushButton(QPushButton *button)
   button->update();
 }
 
+QStringList tokenizeSearchWords(const QString &text)
+{
+  static const QRegularExpression wordRe(QStringLiteral("[\\p{L}\\p{N}]+"));
+  QStringList words;
+  auto it = wordRe.globalMatch(text.toLower());
+  while (it.hasNext()) {
+    words.append(it.next().captured(0));
+  }
+  return words;
+}
+
+QString russianWordStem(const QString &word)
+{
+  static const QStringList endings = {
+      QStringLiteral("иями"), QStringLiteral("ями"), QStringLiteral("ами"), QStringLiteral("ией"),
+      QStringLiteral("ием"), QStringLiteral("иях"), QStringLiteral("иям"), QStringLiteral("ого"),
+      QStringLiteral("его"), QStringLiteral("ому"), QStringLiteral("ему"), QStringLiteral("ыми"),
+      QStringLiteral("ими"), QStringLiteral("ую"), QStringLiteral("юю"), QStringLiteral("ая"),
+      QStringLiteral("яя"), QStringLiteral("ое"), QStringLiteral("ее"), QStringLiteral("ые"),
+      QStringLiteral("ие"), QStringLiteral("ий"), QStringLiteral("ый"), QStringLiteral("ой"),
+      QStringLiteral("ей"), QStringLiteral("ия"), QStringLiteral("ию"), QStringLiteral("ии"),
+      QStringLiteral("ия"), QStringLiteral("ух"), QStringLiteral("их"), QStringLiteral("ым"),
+      QStringLiteral("им"), QStringLiteral("ом"), QStringLiteral("ем"), QStringLiteral("ам"),
+      QStringLiteral("ям"), QStringLiteral("ах"), QStringLiteral("ях"), QStringLiteral("ов"),
+      QStringLiteral("ев"), QStringLiteral("а"), QStringLiteral("я"), QStringLiteral("о"),
+      QStringLiteral("е"), QStringLiteral("ы"), QStringLiteral("и"), QStringLiteral("у"),
+      QStringLiteral("ю"), QStringLiteral("ь"), QStringLiteral("й"),
+  };
+  const QString lower = word.toLower();
+  for (const QString &ending : endings) {
+    if (lower.endsWith(ending) && lower.size() - ending.size() >= 3) {
+      return lower.left(lower.size() - ending.size());
+    }
+  }
+  return lower;
+}
+
+/** Field showing the recordings search result count in the same chrome as toolbar buttons. */
+class FoundCountLabel final : public QLabel {
+public:
+  explicit FoundCountLabel(QWidget *parent = nullptr)
+      : QLabel(parent)
+  {
+    setAlignment(Qt::AlignCenter);
+    setMinimumHeight(30);
+    setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+    setText(QObject::tr("Найдено:0"));
+  }
+  void setCount(int count) { setText(QObject::tr("Найдено:%1").arg(count)); }
+
+protected:
+  void paintEvent(QPaintEvent *) override
+  {
+    QStylePainter painter(this);
+    QStyleOptionButton option;
+    option.initFrom(this);
+    option.rect = rect();
+    option.text = text();
+    option.features = QStyleOptionButton::None;
+    option.state |= QStyle::State_Enabled | QStyle::State_Raised;
+    option.state &= ~(QStyle::State_Sunken | QStyle::State_On);
+    painter.drawControl(QStyle::CE_PushButton, option);
+  }
+};
+
 /** Paints checked filter buttons with Highlight fill via the system style (no QSS). */
 class CheckedAccentButtonFilter final : public QObject {
 public:
@@ -735,6 +805,7 @@ MainWindow::MainWindow(itl::CommunicatorClient *client, itl::CallManager *calls,
     , m_waitingCallWindow(new CallWindow(this))
     , m_chatDialog(new ChatDialog(client, this))
 {
+  m_p2pVideo = new itl::P2pVideoManager(m_client->chat(), &m_client->appSettings(), this);
   setupWaitingCallWindow();
   setWindowTitle(tr("OpenSource Communicator"));
   setProperty("itlNoMaximize", true);
@@ -1040,11 +1111,47 @@ MainWindow::MainWindow(itl::CommunicatorClient *client, itl::CallManager *calls,
   auto *recordingsToolbarLayout = new QVBoxLayout(m_recordingsToolbar);
   recordingsToolbarLayout->setContentsMargins(0, 6, 0, 6);
   recordingsToolbarLayout->setSpacing(8);
+  auto *matchRow = new QHBoxLayout;
+  matchRow->setContentsMargins(0, 0, 0, 0);
+  matchRow->setSpacing(6);
+  m_recordingsMatchGroup = new QButtonGroup(this);
+  struct {
+    const char *label;
+    const char *tooltip;
+    RecordingsMatchMode mode;
+  } matchModes[] = {
+      {QT_TR_NOOP("По корню"),
+       QT_TR_NOOP("Например, «Дмитрий» найдёт «Дмитрия», «Дмитрию»"),
+       RecordingsMatchMode::Root},
+      {QT_TR_NOOP("Полностью"),
+       QT_TR_NOOP("Точное совпадение слова"),
+       RecordingsMatchMode::Exact},
+  };
+  for (const auto &def : matchModes) {
+    auto *btn = new QPushButton(tr(def.label));
+    btn->setObjectName(QStringLiteral("filterBtn"));
+    btn->setCheckable(true);
+    btn->setChecked(def.mode == m_recordingsMatchMode);
+    btn->setToolTip(tr(def.tooltip));
+    btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    m_recordingsMatchGroup->addButton(btn, static_cast<int>(def.mode));
+    matchRow->addWidget(btn, 1);
+  }
+  auto *foundLabel = new FoundCountLabel;
+  foundLabel->setObjectName(QStringLiteral("foundCountLabel"));
+  {
+    const QFontMetrics fm(foundLabel->font());
+    foundLabel->setFixedWidth(fm.horizontalAdvance(tr("Найдено:0000")) + 24);
+  }
+  m_recordingsFoundLabel = foundLabel;
+  matchRow->addWidget(foundLabel);
+  recordingsToolbarLayout->addLayout(matchRow);
   m_recordingsSearchEdit = new QLineEdit;
   m_recordingsSearchEdit->setObjectName(QStringLiteral("searchEdit"));
   m_recordingsSearchEdit->setPlaceholderText(tr("Поиск по словам в расшифровках звонков"));
   m_recordingsSearchEdit->setClearButtonEnabled(true);
   recordingsToolbarLayout->addWidget(m_recordingsSearchEdit);
+
   recordingsLayout->addWidget(m_recordingsToolbar);
 
   m_recordingsList = new QListWidget;
@@ -1131,6 +1238,7 @@ MainWindow::MainWindow(itl::CommunicatorClient *client, itl::CallManager *calls,
   connect(m_historyPeriodBtn, &QPushButton::clicked, this, &MainWindow::onHistoryPeriodClicked);
   connect(m_historySearchEdit, &QLineEdit::textChanged, this, &MainWindow::onHistorySearchChanged);
   connect(m_recordingsSearchEdit, &QLineEdit::textChanged, this, &MainWindow::onRecordingsSearchChanged);
+  connect(m_recordingsMatchGroup, &QButtonGroup::idClicked, this, &MainWindow::onRecordingsMatchChanged);
   connect(m_recordingsList, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *item) {
     if (item) {
       openRecordingDialog(item->data(Qt::UserRole).toString());
@@ -1160,12 +1268,32 @@ MainWindow::MainWindow(itl::CommunicatorClient *client, itl::CallManager *calls,
   connect(m_callWindow, &CallWindow::transferRequested, this, &MainWindow::onTransfer);
   connect(m_callWindow, &CallWindow::notesChanged, this, &MainWindow::onCallNotesChanged);
   connect(m_callWindow, &CallWindow::videoSendingRequested, this, [this](bool enabled) {
-    if (!m_activeLeg.isEmpty()) {
-      m_calls->sendVideo(m_activeLeg, enabled);
+    if (m_activeLeg.isEmpty()) {
+      return;
     }
+    const QString peer = callPeerForLeg(m_activeLeg);
+    const bool oscPeer = !m_demoMode && m_client->chat()->isOscPeer(peer);
+    if (oscPeer) {
+      if (!enabled) {
+        m_p2pVideo->setSending(m_activeLeg, false);
+        return;
+      }
+      if (!m_p2pVideo->hasSession(m_activeLeg)) {
+        m_callWindow->setVideoCall(true);
+        m_callWindow->setVideoSending(true);
+        m_p2pVideo->startVideo(m_activeLeg);
+      } else {
+        m_p2pVideo->setSending(m_activeLeg, true);
+      }
+      return;
+    }
+    m_calls->sendVideo(m_activeLeg, enabled);
   });
   connect(m_callWindow, &CallWindow::screenSharingRequested, this, [this](bool enabled) {
-    if (!m_activeLeg.isEmpty()) {
+    if (m_activeLeg.isEmpty()) {
+      return;
+    }
+    if (m_p2pVideo->hasSession(m_activeLeg)) {
 #ifdef Q_OS_WIN
       if (enabled) {
         VideoSourceDialog sourceDialog(/*screensOnly=*/true, this);
@@ -1173,14 +1301,30 @@ MainWindow::MainWindow(itl::CommunicatorClient *client, itl::CallManager *calls,
           m_callWindow->setScreenSharing(false);
           return;
         }
-        m_calls->setVideoSource({}, sourceDialog.screenName(), true);
+        m_p2pVideo->setVideoSource({}, sourceDialog.screenName(), true);
       }
 #endif
-      m_calls->setScreenSharing(m_activeLeg, enabled);
+      m_p2pVideo->setScreenSharing(m_activeLeg, enabled);
+      return;
     }
+#ifdef Q_OS_WIN
+    if (enabled) {
+      VideoSourceDialog sourceDialog(/*screensOnly=*/true, this);
+      if (sourceDialog.exec() != QDialog::Accepted) {
+        m_callWindow->setScreenSharing(false);
+        return;
+      }
+      m_calls->setVideoSource({}, sourceDialog.screenName(), true);
+    }
+#endif
+    m_calls->setScreenSharing(m_activeLeg, enabled);
   });
   connect(m_callWindow, &CallWindow::videoBlurRequested, this, [this](bool enabled) {
-    m_calls->setVideoBlur(enabled);
+    if (m_p2pVideo->hasSession(m_activeLeg)) {
+      m_p2pVideo->setVideoBlur(enabled);
+    } else {
+      m_calls->setVideoBlur(enabled);
+    }
   });
 
   connect(m_client, &itl::CommunicatorClient::statusMessage, this, &MainWindow::onStatusMessage);
@@ -1318,6 +1462,48 @@ MainWindow::MainWindow(itl::CommunicatorClient *client, itl::CallManager *calls,
             if (CallWindow *win = callWindowForLeg(leg)) {
               win->setScreenSharing(sharing);
             }
+          });
+  connect(m_p2pVideo, &itl::P2pVideoManager::remoteVideoFrame,
+          this, [this](const QString &leg, const QImage &frame) {
+            if (CallWindow *win = callWindowForLeg(leg)) {
+              win->setRemoteVideoFrame(frame);
+            }
+          });
+  connect(m_p2pVideo, &itl::P2pVideoManager::localVideoFrame, this, [this](const QImage &frame) {
+    const QString leg = !m_activeLeg.isEmpty() ? m_activeLeg : m_pendingP2pVideoLeg;
+    if (CallWindow *win = callWindowForLeg(leg)) {
+      win->setLocalVideoFrame(frame);
+    }
+  });
+  connect(m_p2pVideo, &itl::P2pVideoManager::videoSendingChanged,
+          this, [this](const QString &leg, bool sending) {
+            if (CallWindow *win = callWindowForLeg(leg)) {
+              win->setVideoSending(sending);
+            }
+          });
+  connect(m_p2pVideo, &itl::P2pVideoManager::screenSharingChanged,
+          this, [this](const QString &leg, bool sharing) {
+            if (CallWindow *win = callWindowForLeg(leg)) {
+              win->setScreenSharing(sharing);
+            }
+          });
+  connect(m_p2pVideo, &itl::P2pVideoManager::videoActiveChanged,
+          this, [this](const QString &leg, bool active) {
+            CallWindow *win = callWindowForLeg(leg);
+            if (!win) {
+              return;
+            }
+            if (active) {
+              win->setVideoCall(true);
+              win->setVideoSending(m_p2pVideo->isSending(leg));
+            } else if (m_calls && m_calls->call(leg)) {
+              win->setVideoCall(false);
+              win->setVideoSending(false);
+            }
+          });
+  connect(m_p2pVideo, &itl::P2pVideoManager::videoError, this,
+          [this](const QString &, const QString &message) {
+            onStatusMessage(tr("Видео: %1").arg(message));
           });
 
   m_client->loadSettings();
@@ -2250,6 +2436,13 @@ void MainWindow::onRecordingsSearchChanged(const QString &text)
   rebuildRecordingsList();
 }
 
+void MainWindow::onRecordingsMatchChanged(int id)
+{
+  m_recordingsMatchMode = static_cast<RecordingsMatchMode>(id);
+  updateHistoryButtonStyles();
+  rebuildRecordingsList();
+}
+
 void MainWindow::applyLinkButtonStyle(QPushButton *button) const
 {
   if (!button) {
@@ -2591,6 +2784,10 @@ void MainWindow::openTranscriptionDialog(const QStringList &preselectFiles,
       m_recordingsCacheValid = false;
       m_recordingsBuiltValid = false;
       m_transcriptTextCache.clear();
+    m_transcriptExactWords.clear();
+    m_transcriptRootWords.clear();
+      m_transcriptExactWords.clear();
+      m_transcriptRootWords.clear();
       rebuildHistoryList();
       rebuildRecordingsList();
     });
@@ -2600,12 +2797,191 @@ void MainWindow::openTranscriptionDialog(const QStringList &preselectFiles,
   m_transcriptionDialog->activateWindow();
 }
 
-void MainWindow::openRecordingDialog(const QString &audioPath)
+void MainWindow::openRecordingDialog(const QString &audioPath, bool autoStart)
 {
   if (audioPath.isEmpty() || !QFileInfo::exists(audioPath)) {
     return;
   }
-  openTranscriptionDialog({audioPath});
+  openTranscriptionDialog({audioPath}, false, autoStart);
+}
+
+namespace {
+bool recordingHasTranscript(const itl::RecordingEntry &entry)
+{
+  return !entry.transcriptPath.isEmpty() && QFileInfo::exists(entry.transcriptPath);
+}
+
+QString resolvedAsrPackId()
+{
+  QSettings settings;
+  QString packId = settings.value(QStringLiteral("asrModelId")).toString();
+  const QList<itl::TinyAsrPack> packs = itl::tinyAsrPacks();
+  if (packId.isEmpty() && !packs.isEmpty()) {
+    packId = packs.first().id;
+  }
+  return packId;
+}
+
+QString resolvedAsrLanguage(const QString &packId)
+{
+  QSettings settings;
+  const QString saved = settings.value(QStringLiteral("asrLanguage")).toString();
+  for (const itl::TinyAsrPack &pack : itl::tinyAsrPacks()) {
+    if (pack.id == packId) {
+      if (!saved.isEmpty() && pack.languages.contains(saved)) {
+        return saved;
+      }
+      if (!pack.languages.isEmpty()) {
+        return pack.languages.first();
+      }
+      break;
+    }
+  }
+  return saved;
+}
+
+HistoryRowWidget *recordingRowForPath(QListWidget *list, const QString &path)
+{
+  if (!list) {
+    return nullptr;
+  }
+  for (int i = 0; i < list->count(); ++i) {
+    QListWidgetItem *item = list->item(i);
+    if (item && item->data(Qt::UserRole).toString() == path) {
+      return qobject_cast<HistoryRowWidget *>(list->itemWidget(item));
+    }
+  }
+  return nullptr;
+}
+} // namespace
+
+MainWindow::~MainWindow()
+{
+  if (m_bgTranscribeWorker) {
+    m_bgTranscribeWorker->requestCancel();
+  }
+  if (m_bgTranscribeThread) {
+    m_bgTranscribeThread->quit();
+    if (!m_bgTranscribeThread->wait(15000)) {
+      m_bgTranscribeThread->terminate();
+      m_bgTranscribeThread->wait(2000);
+    }
+  }
+}
+
+void MainWindow::enqueueBackgroundTranscription(const QString &audioPath)
+{
+  if (audioPath.isEmpty() || !QFileInfo::exists(audioPath)) {
+    return;
+  }
+  const QString packId = resolvedAsrPackId();
+  if (!itl::tinyAsrAvailable() || !itl::TinyAsrModelManager::isPackReady(packId)) {
+    QMessageBox::information(this, tr("Расшифровка"),
+                             tr("Модель не загружена. Откройте «Настройки → Запись → Настройки расшифровки»."));
+    return;
+  }
+  if (!m_bgTranscribeQueue.contains(audioPath)) {
+    m_bgTranscribeQueue.append(audioPath);
+  }
+  if (HistoryRowWidget *row = recordingRowForPath(m_recordingsList, audioPath)) {
+    row->setDetailText(tr("в очереди на расшифровку"));
+  }
+  if (!m_bgTranscribeWorker) {
+    startNextBackgroundTranscription();
+  }
+}
+
+void MainWindow::startNextBackgroundTranscription()
+{
+  while (!m_bgTranscribeQueue.isEmpty()) {
+    const QString audioPath = m_bgTranscribeQueue.takeFirst();
+    const QString packId = resolvedAsrPackId();
+    const QString language = resolvedAsrLanguage(packId);
+    if (language.isEmpty() || !itl::TinyAsrModelManager::isPackReady(packId)) {
+      if (HistoryRowWidget *row = recordingRowForPath(m_recordingsList, audioPath)) {
+        row->setDetailText(tr("нет расшифровки"));
+      }
+      continue;
+    }
+
+    QString directory = m_client->appSettings().recordingDirectory().trimmed();
+    if (directory.isEmpty()) {
+      directory = itl::AppSettings::defaultRecordingDirectory();
+    }
+    const QList<itl::RecordingEntry> recordings = itl::listRecordings(directory);
+    const itl::RecordingEntry *found = nullptr;
+    for (const itl::RecordingEntry &entry : recordings) {
+      if (entry.primaryAudioPath == audioPath || entry.audioPaths.contains(audioPath)) {
+        found = &entry;
+        break;
+      }
+    }
+    if (!found || recordingHasTranscript(*found)) {
+      continue;
+    }
+    const itl::RecordingEntry entry = *found;
+    if (recordingHasTranscript(entry)) {
+      continue;
+    }
+
+    itl::TranscriptionJob job;
+    job.audioPaths = entry.audioPaths;
+    job.outputPath = entry.transcriptPath;
+    m_bgTranscribeCurrentPath = entry.primaryAudioPath;
+
+    auto *thread = new QThread(this);
+    auto *worker = new itl::TinyAsrBatchWorker(
+        {job},
+        itl::TinyAsrModelManager::modelPath(packId),
+        itl::TinyAsrModelManager::vadPath(),
+        language);
+    worker->moveToThread(thread);
+    m_bgTranscribeThread = thread;
+    m_bgTranscribeWorker = worker;
+
+    connect(thread, &QThread::started, worker, &itl::TinyAsrBatchWorker::run);
+    connect(worker, &itl::TinyAsrBatchWorker::fileProgress, this,
+            [this, path = entry.primaryAudioPath](int, double, float fraction) {
+              if (HistoryRowWidget *row = recordingRowForPath(m_recordingsList, path)) {
+                row->setDetailText(tr("расшифровка: %1%")
+                                       .arg(static_cast<int>(qBound(0.0f, fraction, 1.0f) * 100.0f)));
+              }
+            });
+    connect(worker, &itl::TinyAsrBatchWorker::fileFinished, this,
+            [this, path = entry.primaryAudioPath](int, const QString &, const QString &, const QString &error) {
+              if (HistoryRowWidget *row = recordingRowForPath(m_recordingsList, path)) {
+                if (error.isEmpty()) {
+                  row->setHasTranscript(true);
+                  row->setDetailText(tr("есть расшифровка"));
+                } else {
+                  row->setDetailText(tr("ошибка расшифровки"));
+                }
+              }
+              m_recordingsCacheValid = false;
+              m_recordingsBuiltValid = false;
+            });
+    connect(worker, &itl::TinyAsrBatchWorker::batchFinished, this, [this, thread, worker]() {
+      if (m_bgTranscribeWorker == worker) {
+        m_bgTranscribeWorker = nullptr;
+      }
+      if (m_bgTranscribeThread == thread) {
+        m_bgTranscribeThread = nullptr;
+      }
+      m_bgTranscribeCurrentPath.clear();
+      connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+      thread->quit();
+      worker->deleteLater();
+      m_recordingsCacheValid = false;
+      m_recordingsBuiltValid = false;
+      if (m_recordingsPage && m_tabStack && m_tabBar
+          && m_tabStack->currentIndex() == m_tabStack->indexOf(m_recordingsPage)) {
+        rebuildRecordingsList();
+      }
+      startNextBackgroundTranscription();
+    });
+    thread->start(QThread::LowPriority);
+    return;
+  }
 }
 
 QList<itl::CallHistoryEntry> MainWindow::currentHistoryEntries() const
@@ -2835,12 +3211,15 @@ void MainWindow::rebuildHistoryList()
     if (isRecording) {
       const QString recordingPath = entry.localRecordingPath;
       rowWidget->setRecordingMode(true);
+      rowWidget->setHasTranscript(recordingTranscribed);
       connect(rowWidget, &HistoryRowWidget::callRequested, this,
               [this, recordingPath](const QString &) { openRecordingDialog(recordingPath); });
       connect(rowWidget, &HistoryRowWidget::chatRequested, this,
               [this, recordingPath](const QString &) { openRecordingDialog(recordingPath); });
       connect(rowWidget, &HistoryRowWidget::notesRequested, this,
               [this, recordingPath](const QString &) { openRecordingDialog(recordingPath); });
+      connect(rowWidget, &HistoryRowWidget::transcribeRequested, this,
+              [this, recordingPath](const QString &) { enqueueBackgroundTranscription(recordingPath); });
     } else {
       connect(rowWidget, &HistoryRowWidget::callRequested, this, &MainWindow::onCallFromRow);
       connect(rowWidget, &HistoryRowWidget::chatRequested, this, &MainWindow::onChatFromRow);
@@ -2913,7 +3292,8 @@ void MainWindow::rebuildRecordingsList()
   if (m_recordingsBuiltValid
       && m_recordingsBuiltDirectory == directory
       && m_recordingsBuiltDirMtimeMs == dirMtimeMs
-      && m_recordingsBuiltSearch == m_recordingsSearch) {
+      && m_recordingsBuiltSearch == m_recordingsSearch
+      && m_recordingsBuiltMatchMode == m_recordingsMatchMode) {
     return;
   }
 
@@ -2925,6 +3305,8 @@ void MainWindow::rebuildRecordingsList()
     m_recordingsCacheDirMtimeMs = dirMtimeMs;
     m_recordingsCacheValid = true;
     m_transcriptTextCache.clear();
+    m_transcriptExactWords.clear();
+    m_transcriptRootWords.clear();
   }
 
   ++m_recordingsBuildGeneration;
@@ -2933,35 +3315,68 @@ void MainWindow::rebuildRecordingsList()
   m_recordingsBuiltDirectory = directory;
   m_recordingsBuiltDirMtimeMs = dirMtimeMs;
   m_recordingsBuiltSearch = m_recordingsSearch;
+  m_recordingsBuiltMatchMode = m_recordingsMatchMode;
   m_recordingsPending.clear();
   m_recordingsPendingIndex = 0;
   m_recordingsList->clear();
 
-  const QString needle = m_recordingsSearch;
+  const bool rootMode = m_recordingsMatchMode == RecordingsMatchMode::Root;
+  const QStringList queryWords = tokenizeSearchWords(m_recordingsSearch);
+  QStringList queryKeys;
+  queryKeys.reserve(queryWords.size());
+  for (const QString &word : queryWords) {
+    queryKeys.append(rootMode ? russianWordStem(word) : word);
+  }
+
   m_recordingsPending.reserve(m_recordingsCache.size());
   for (const itl::RecordingEntry &rec : m_recordingsCache) {
-    if (!needle.isEmpty()) {
-      bool match = rec.title.contains(needle, Qt::CaseInsensitive)
-                   || rec.primaryAudioPath.contains(needle, Qt::CaseInsensitive);
-      if (!match && !rec.transcriptPath.isEmpty()) {
-        auto it = m_transcriptTextCache.constFind(rec.transcriptPath);
-        QString text;
-        if (it != m_transcriptTextCache.constEnd()) {
-          text = it.value();
-        } else if (QFileInfo::exists(rec.transcriptPath)) {
-          QFile txt(rec.transcriptPath);
-          if (txt.open(QIODevice::ReadOnly)) {
-            text = QString::fromUtf8(txt.readAll());
+    if (!queryKeys.isEmpty()) {
+      QSet<QString> words;
+      const QStringList titleWords = tokenizeSearchWords(rec.title);
+      words.reserve(titleWords.size() + 64);
+      for (const QString &word : titleWords) {
+        words.insert(rootMode ? russianWordStem(word) : word);
+      }
+      if (!rec.transcriptPath.isEmpty()) {
+        const QString &path = rec.transcriptPath;
+        QHash<QString, QSet<QString>> *cache = rootMode ? &m_transcriptRootWords : &m_transcriptExactWords;
+        if (!cache->contains(path)) {
+          if (!m_transcriptTextCache.contains(path)) {
+            QString text;
+            if (QFileInfo::exists(path)) {
+              QFile txt(path);
+              if (txt.open(QIODevice::ReadOnly)) {
+                text = QString::fromUtf8(txt.readAll());
+              }
+            }
+            m_transcriptTextCache.insert(path, text);
           }
-          m_transcriptTextCache.insert(rec.transcriptPath, text);
+          QSet<QString> cached;
+          const QStringList transcriptWords = tokenizeSearchWords(m_transcriptTextCache.value(path));
+          cached.reserve(transcriptWords.size());
+          for (const QString &word : transcriptWords) {
+            cached.insert(rootMode ? russianWordStem(word) : word);
+          }
+          cache->insert(path, cached);
         }
-        match = text.contains(needle, Qt::CaseInsensitive);
+        words.unite(cache->value(path));
+      }
+      bool match = true;
+      for (const QString &key : queryKeys) {
+        if (!words.contains(key)) {
+          match = false;
+          break;
+        }
       }
       if (!match) {
         continue;
       }
     }
     m_recordingsPending.append(rec);
+  }
+
+  if (m_recordingsFoundLabel) {
+    m_recordingsFoundLabel->setText(tr("Найдено:%1").arg(m_recordingsPending.size()));
   }
 
   if (m_recordingsPending.isEmpty()) {
@@ -3003,6 +3418,7 @@ void MainWindow::appendRecordingsChunk(int generation)
                                            arrow, arrowColor, false);
     rowWidget->setChromeAlpha(m_wallpaperActive ? alpha : 255);
     rowWidget->setRecordingMode(true);
+    rowWidget->setHasTranscript(hasTranscriptFile);
     const QString recordingPath = rec.primaryAudioPath;
     connect(rowWidget, &HistoryRowWidget::callRequested, this,
             [this, recordingPath](const QString &) { openRecordingDialog(recordingPath); });
@@ -3010,6 +3426,8 @@ void MainWindow::appendRecordingsChunk(int generation)
             [this, recordingPath](const QString &) { openRecordingDialog(recordingPath); });
     connect(rowWidget, &HistoryRowWidget::notesRequested, this,
             [this, recordingPath](const QString &) { openRecordingDialog(recordingPath); });
+    connect(rowWidget, &HistoryRowWidget::transcribeRequested, this,
+            [this, recordingPath](const QString &) { enqueueBackgroundTranscription(recordingPath); });
     connect(rowWidget, &HistoryRowWidget::copyNumberRequested, this, [](const QString &number) {
       QApplication::clipboard()->setText(number);
     });
@@ -3082,7 +3500,7 @@ void MainWindow::runHistorySelfTest()
 
 void MainWindow::updateHistoryButtonStyles()
 {
-  for (QButtonGroup *group : {m_historyDirGroup, m_historyScopeGroup}) {
+  for (QButtonGroup *group : {m_historyDirGroup, m_historyScopeGroup, m_recordingsMatchGroup}) {
     if (!group) {
       continue;
     }
@@ -3654,7 +4072,7 @@ void MainWindow::onSettings()
 
   connect(dlg, &SettingsDialog::transcribeAllRequested, this, [this]() {
     QTimer::singleShot(0, this, [this]() {
-      openTranscriptionDialog({}, /*selectAll=*/true, /*autoStart=*/true);
+      openTranscriptionDialog({}, /*selectAll=*/true, /*autoStart=*/false);
     });
   });
 
@@ -4297,6 +4715,26 @@ void MainWindow::onVideoCallFromRow(const QString &peer)
   if (sourceDialog.exec() != QDialog::Accepted) {
     return;
   }
+  const bool oscPeer = !m_demoMode && m_client->chat()->isOscPeer(peer);
+  if (oscPeer) {
+    m_p2pVideo->setVideoSource(sourceDialog.cameraId(), sourceDialog.screenName(),
+                               sourceDialog.screenSelected());
+    m_activeLeg = m_calls->startOutgoingCall(peer, false);
+    if (m_activeLeg.isEmpty()) {
+      return;
+    }
+    m_pendingP2pVideo = true;
+    m_pendingP2pVideoLeg = m_activeLeg;
+    m_activeIncomingLeg.clear();
+    loadCallNotes(peer);
+    m_callWindow->showOutgoing(peer, displayNameForPeer(peer), detailForPeer(peer));
+    m_callWindow->setVideoCall(true);
+    m_callWindow->setVideoSending(true);
+    m_callWindow->setScreenSharing(sourceDialog.screenSelected());
+    m_callWindow->setAvatarColor(m_client->chat()->peerColor(peer));
+    m_callWindow->setAvatarPixmap(m_client->chat()->peerAvatar(peer));
+    return;
+  }
   m_calls->setVideoSource(sourceDialog.cameraId(), sourceDialog.screenName(),
                           sourceDialog.screenSelected());
   m_activeLeg = m_calls->startOutgoingCall(peer, true);
@@ -4397,6 +4835,17 @@ CallWindow *MainWindow::callWindowForLeg(const QString &leg) const
   return m_callWindow;
 }
 
+QString MainWindow::callPeerForLeg(const QString &leg) const
+{
+  if (itl::CallSession *session = m_calls ? m_calls->call(leg) : nullptr) {
+    return session->peer;
+  }
+  if (m_callTracking.contains(leg)) {
+    return m_callTracking.value(leg).peer;
+  }
+  return {};
+}
+
 QString MainWindow::legForCallWindow(const CallWindow *window) const
 {
   if (!window) {
@@ -4451,6 +4900,19 @@ void MainWindow::updateCallLegUi(const QString &leg, const QString &state, const
     m_onHold = true;
   } else if (leg == m_activeLeg && (state == QStringLiteral("connected") || state == QStringLiteral("resumed"))) {
     m_onHold = false;
+  }
+  if (m_p2pVideo && leg == m_activeLeg
+      && (state == QStringLiteral("connected") || state == QStringLiteral("resumed"))) {
+    const bool oscPeer = !m_demoMode && m_client->chat()->isOscPeer(peer);
+    m_p2pVideo->setActiveCall(leg, peer);
+    win->setVideoAvailable(oscPeer);
+    if (m_pendingP2pVideo && m_pendingP2pVideoLeg == leg) {
+      m_pendingP2pVideo = false;
+      m_pendingP2pVideoLeg.clear();
+      win->setVideoCall(true);
+      win->setVideoSending(true);
+      m_p2pVideo->startVideo(leg);
+    }
   }
 }
 
@@ -4780,22 +5242,35 @@ void MainWindow::onTransfer()
   }
 
   QHash<QString, QString> peerNames;
+  QHash<QString, QString> peerPresence;
   for (auto it = m_contacts.cbegin(); it != m_contacts.cend(); ++it) {
     if (it.value().isSelf) {
       continue;
     }
     const QString name = it.value().name.isEmpty() ? displayNameForPeer(it.key()) : it.value().name;
     peerNames.insert(it.key(), name);
+    peerPresence.insert(it.key(), it.value().presence);
   }
 
   const QString excludePeer = m_callWindow ? m_callWindow->peer() : QString();
   TransferDialog dlg(peerNames, m_selfPeer, excludePeer, this);
+  dlg.setPeerPresence(peerPresence);
   if (dlg.exec() != QDialog::Accepted) {
     return;
   }
 
   const QString peer = dlg.selectedPeer();
   if (peer.isEmpty()) {
+    return;
+  }
+
+  const QString targetPresence = m_contacts.value(peer).presence.toLower();
+  if (targetPresence == QStringLiteral("in-call") || targetPresence == QStringLiteral("busy")) {
+    QMessageBox::information(this, tr("Перевод"),
+                             tr("Контакт сейчас недоступен для перевода (%1).")
+                                 .arg(targetPresence == QStringLiteral("in-call")
+                                          ? tr("говорит по телефону")
+                                          : tr("занят")));
     return;
   }
 
@@ -5207,6 +5682,13 @@ void MainWindow::onCallStateChanged(const QString &leg, const QString &state, co
     return;
   }
   if (state == QStringLiteral("transferred")) {
+    if (m_p2pVideo) {
+      m_p2pVideo->clearActiveCall(leg);
+    }
+    if (m_pendingP2pVideo && m_pendingP2pVideoLeg == leg) {
+      m_pendingP2pVideo = false;
+      m_pendingP2pVideoLeg.clear();
+    }
     const QString transferName = detail.isEmpty() ? tr("контакт") : displayNameForPeer(detail);
     finalizeCallHistory(leg, QStringLiteral("transferred"),
                         transferName.isEmpty() ? detail : transferName);
@@ -5229,6 +5711,13 @@ void MainWindow::onCallStateChanged(const QString &leg, const QString &state, co
   }
   if (state == QStringLiteral("ended") || state == QStringLiteral("rejected")
       || state == QStringLiteral("error")) {
+    if (m_p2pVideo) {
+      m_p2pVideo->clearActiveCall(leg);
+    }
+    if (m_pendingP2pVideo && m_pendingP2pVideoLeg == leg) {
+      m_pendingP2pVideo = false;
+      m_pendingP2pVideoLeg.clear();
+    }
     finalizeCallHistory(leg, state);
 
     if (leg == m_activeIncomingLeg) {

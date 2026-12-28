@@ -55,6 +55,7 @@ public:
 
     bool isSmsPeer(const QString &peer) const;
     QString normalizedPeer(const QString &peer) const;
+    QString selfLogin() const { return m_selfLogin; }
     int sendMessage(const QString &peer, const QString &text);
     /// Domain contacts that should receive Openping! on login (not yet confirmed OSC).
     void setOpenpingCandidates(const QStringList &peers);
@@ -82,6 +83,10 @@ public:
     bool sendColorShare(const QString &peer);
     /// Share a file in chat (`**fnm=…;enc=b64;cnt=…**`, persist=true).
     bool sendFileShare(const QString &peer, const QString &filePath);
+    /// Hidden control channel for OSC-to-OSC P2P video signalling (persist=false).
+    bool sendP2pVideoSignal(const QString &peer, const QByteArray &payload);
+    static bool isP2pVideoSignal(const QString &body);
+    static QByteArray decodeP2pVideoSignal(const QString &body);
     QString peerColor(const QString &peer) const;
     QPixmap peerAvatar(const QString &peer) const;
     static bool isColorAdvertisement(const QString &body);
@@ -128,6 +133,8 @@ signals:
     void oscPeersChanged();
     /// Emitted once when a contact is newly confirmed as OpenSource Communicator.
     void oscPeerDiscovered(const QString &peer);
+    void p2pVideoSignalReceived(const QString &peer, const QByteArray &payload);
+    void p2pVideoSignalSent(const QString &peer, const QByteArray &payload);
     /// Demo only: outbound «Теперь ты …» renames the contact in the UI.
     void demoPeerRenameRequested(const QString &peer, const QString &newName);
     /// Demo only: outbound «call me N» schedules an incoming call after N seconds.

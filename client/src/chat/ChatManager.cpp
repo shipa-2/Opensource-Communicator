@@ -91,6 +91,11 @@ QRegularExpression themeShareRe()
   return QRegularExpression(
       QStringLiteral("^\\*\\*fnm=theme\\.(?:jpg|jpeg|png);enc=b64;ui=(\\d+);list=(\\d+);cnt=([A-Za-z0-9+/=]+)\\*\\*$"));
 }
+
+QRegularExpression p2pVideoSignalRe()
+{
+  return QRegularExpression(QStringLiteral("^\\*\\*p2pvid=([A-Za-z0-9+/=]+)\\*\\*$"));
+}
 } // namespace
 
 ChatManager::ChatManager(WsApiClient *api, QObject *parent)
@@ -498,6 +503,17 @@ void ChatManager::handlePayload(const QJsonObject &payload)
     }
 
     const QString body = messageBody(raw);
+    if (!body.isEmpty() && isP2pVideoSignal(body)) {
+      const QString sender = imColorAdPeer(payload, raw);
+      if (!sender.isEmpty()) {
+        addOscPeer(sender);
+        const QByteArray data = decodeP2pVideoSignal(body);
+        if (!data.isEmpty()) {
+          emit p2pVideoSignalReceived(sender, data);
+        }
+      }
+      return;
+    }
     if (!body.isEmpty() && isOpenping(body)) {
       const QString sender = imColorAdPeer(payload, raw);
       if (!sender.isEmpty()) {
@@ -632,7 +648,7 @@ void ChatManager::handlePayload(const QJsonObject &payload)
       if (im.body.isEmpty()) {
         continue;
       }
-      if (isOpenping(im.body)) {
+      if (isOpenping(im.body) || isP2pVideoSignal(im.body)) {
         continue;
       }
       if (isThemeApplied(im.body)) {
@@ -1607,6 +1623,36 @@ void ChatManager::sendColorAdvertisement(const QString &color)
 bool ChatManager::isOpenping(const QString &body)
 {
   return body.trimmed() == QStringLiteral("Openping!");
+}
+
+bool ChatManager::isP2pVideoSignal(const QString &body)
+{
+  return p2pVideoSignalRe().match(body.trimmed()).hasMatch();
+}
+
+QByteArray ChatManager::decodeP2pVideoSignal(const QString &body)
+{
+  const QRegularExpressionMatch match = p2pVideoSignalRe().match(body.trimmed());
+  if (!match.hasMatch()) {
+    return {};
+  }
+  return QByteArray::fromBase64(match.captured(1).toLatin1());
+}
+
+bool ChatManager::sendP2pVideoSignal(const QString &peer, const QByteArray &payload)
+{
+  if (m_demoMode || !m_api || payload.isEmpty()) {
+    return false;
+  }
+  const QString normalized = normalizePeer(peer);
+  if (normalized.isEmpty() || isPhonePeer(normalized) || !isOscPeer(normalized)) {
+    return false;
+  }
+  const QString body = QStringLiteral("**p2pvid=%1**")
+                           .arg(QString::fromLatin1(payload.toBase64()));
+  m_api->sendIm(normalized, body, {}, false, false);
+  emit p2pVideoSignalSent(normalized, payload);
+  return true;
 }
 
 QString ChatManager::peerColor(const QString &peer) const

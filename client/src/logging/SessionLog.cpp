@@ -51,6 +51,9 @@ bool scopeMatches(SessionLog::Scope scope, const QString &category)
             || category.startsWith(QStringLiteral("itl.audio")) || category == QStringLiteral("itl.media")
             || category.startsWith(QStringLiteral("itl.record"));
     }
+    if (scope == SessionLog::Scope::Transcription) {
+        return category.startsWith(QStringLiteral("itl.asr"));
+    }
     return category.startsWith(QStringLiteral("itl.ws")) || category.startsWith(QStringLiteral("itl.client"));
 }
 
@@ -83,6 +86,7 @@ QString scopeTitle(SessionLog::Scope scope)
     switch (scope) {
     case SessionLog::Scope::Media: return QStringLiteral("calls and media (itl.call, itl.audio, itl.media, itl.record, rtc)");
     case SessionLog::Scope::Network: return QStringLiteral("network and login (itl.ws, itl.client)");
+    case SessionLog::Scope::Transcription: return QStringLiteral("transcription (itl.asr)");
     case SessionLog::Scope::All: break;
     }
     return QStringLiteral("all subsystems");

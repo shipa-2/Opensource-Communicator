@@ -46,6 +46,7 @@ private slots:
     void onSaveLogAll();
     void onSaveLogMedia();
     void onSaveLogNetwork();
+    void onSaveLogTranscription();
     void onCheckUpdates();
     void onAutoUpdateRelease();
     void onAutoUpdatePreRelease();

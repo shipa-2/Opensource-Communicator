@@ -108,7 +108,7 @@ QString TinyAsrModelManager::paraPath()
     return modelsDirectory() + QStringLiteral("/tinypar.tpar");
 }
 
-bool TinyAsrModelManager::isPackReady(const QString &packId) const
+bool TinyAsrModelManager::isPackReady(const QString &packId)
 {
     const QFileInfo model(modelPath(packId));
     const QFileInfo vad(vadPath());

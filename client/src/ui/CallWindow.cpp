@@ -307,6 +307,11 @@ void CallWindow::buildUi()
   m_dtmfToggleBtn->setVisible(false);
   root->addWidget(m_dtmfToggleBtn);
 
+  m_startVideoBtn = new QPushButton(tr("Видео"));
+  m_startVideoBtn->setObjectName(QStringLiteral("callActionBtn"));
+  m_startVideoBtn->setVisible(false);
+  root->addWidget(m_startVideoBtn);
+
   m_videoToggleBtn = new QPushButton(tr("Выключить камеру"));
   m_videoToggleBtn->setObjectName(QStringLiteral("callActionBtn"));
   m_videoToggleBtn->setCheckable(true);
@@ -366,6 +371,9 @@ void CallWindow::buildUi()
     if (!phone.isEmpty()) {
       QDesktopServices::openUrl(QUrl(QStringLiteral("tg://resolve?phone=%1").arg(phone)));
     }
+  });
+  connect(m_startVideoBtn, &QPushButton::clicked, this, [this]() {
+    emit videoSendingRequested(true);
   });
   connect(m_videoToggleBtn, &QPushButton::toggled, this, [this](bool enabled) {
     m_videoToggleBtn->setText(enabled ? tr("Стоп видео") : tr("Включить видео"));
@@ -542,6 +550,7 @@ void CallWindow::setMode(Mode mode)
   m_dtmfToggleBtn->setEnabled(activeCall);
   m_dtmfEnabled = activeCall;
   updateTelegramButton();
+  updateStartVideoButton();
 
   if (mode == Mode::Hidden) {
     setMinimumSize(0, 0);
@@ -756,6 +765,7 @@ void CallWindow::setVideoCall(bool enabled)
   if (m_telegramBtn) {
     m_telegramBtn->setVisible(!enabled && m_mode != Mode::Hidden);
   }
+  updateStartVideoButton();
   if (!enabled) {
     m_remoteVideo->clear();
     m_localVideo->clear();
@@ -771,6 +781,20 @@ void CallWindow::setVideoCall(bool enabled)
     resize(kNormalWidth, qMax(kNormalHeight, m_collapsedHeight));
   }
   updateCollapsedMinimumHeight();
+}
+
+void CallWindow::setVideoAvailable(bool available)
+{
+  if (m_videoAvailable == available) {
+    return;
+  }
+  m_videoAvailable = available;
+  updateStartVideoButton();
+  if (m_mode != Mode::Hidden && !m_videoCall) {
+    captureStandardCallHeight();
+    applyCollapsedCallBounds();
+    resize(kNormalWidth, qMax(height(), m_minCollapsedHeight));
+  }
 }
 
 void CallWindow::setVideoSending(bool enabled)
@@ -1068,6 +1092,7 @@ void CallWindow::closeCall()
   refreshAvatarContent();
   m_dtmfSent.clear();
   setVideoCall(false);
+  setVideoAvailable(false);
   setVideoSending(false);
   setScreenSharing(false);
   setVideoBlur(false);
@@ -1102,6 +1127,16 @@ void CallWindow::updateHoldButtonEnabled()
   }
   const bool activeCall = m_mode == Mode::Active || m_mode == Mode::IncomingAccepted;
   m_holdBtn->setEnabled(activeCall && !m_remoteOnHold);
+}
+
+void CallWindow::updateStartVideoButton()
+{
+  if (!m_startVideoBtn) {
+    return;
+  }
+  const bool activeCall = m_mode == Mode::Active || m_mode == Mode::IncomingAccepted;
+  m_startVideoBtn->setVisible(m_videoAvailable && !m_videoCall && activeCall);
+  m_startVideoBtn->setEnabled(activeCall);
 }
 
 void CallWindow::updateTelegramButton()

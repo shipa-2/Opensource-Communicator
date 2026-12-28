@@ -21,6 +21,8 @@ public:
     QString displayName() const { return m_displayName; }
     void setSelected(bool selected);
     void setRecordingMode(bool enabled) { m_recordingMode = enabled; }
+    void setHasTranscript(bool has) { m_hasTranscript = has; }
+    void setDetailText(const QString &text);
     void setChromeAlpha(int alpha);
     void refreshAppearance();
 
@@ -28,6 +30,7 @@ signals:
     void callRequested(const QString &peer);
     void chatRequested(const QString &peer);
     void notesRequested(const QString &peer);
+    void transcribeRequested(const QString &peer);
     void copyNumberRequested(const QString &number);
 
 protected:
@@ -52,6 +55,7 @@ private:
     bool m_selected = false;
     bool m_hovered = false;
     bool m_recordingMode = false;
+    bool m_hasTranscript = false;
     int m_chromeAlpha = 255;
 
     QLabel *m_arrowLabel = nullptr;

@@ -7,6 +7,7 @@
 #include <QMainWindow>
 #include <QPixmap>
 #include <QPointer>
+#include <QSet>
 #include <QString>
 #include <QVector>
 
@@ -31,6 +32,7 @@ class QJsonObject;
 class QAction;
 class QMenu;
 class QTimer;
+class QThread;
 class QLabel;
 class QResizeEvent;
 
@@ -46,6 +48,7 @@ namespace itl {
 class CommunicatorClient;
 class CallManager;
 class MessageNotifyPlayer;
+class P2pVideoManager;
 }
 
 class MainWindow : public QMainWindow {
@@ -53,6 +56,7 @@ class MainWindow : public QMainWindow {
 
 public:
     explicit MainWindow(itl::CommunicatorClient *client, itl::CallManager *calls, QWidget *parent = nullptr);
+    ~MainWindow() override;
     void refreshTheme();
     void refreshWallpaper();
     void handleIncomingTelUri(const QString &uri);
@@ -104,6 +108,7 @@ private slots:
     void onFilterChanged(int id);
     void onHistoryDirChanged(int id);
     void onRecordingsSearchChanged(const QString &text);
+    void onRecordingsMatchChanged(int id);
     void onHistoryScopeChanged(int id);
     void onHistoryPeriodClicked();
     void onHistorySearchChanged(const QString &text);
@@ -115,6 +120,7 @@ private:
     enum class HistoryDir { All, Incoming, Missed, Outgoing };
     enum class HistoryPeriod { Today, Week, Month, AllTime };
     enum class HistoryScope { Mine, Company, Internal, Recordings };
+    enum class RecordingsMatchMode { Root, Exact };
 
     struct ContactEntry {
         QString name;
@@ -173,7 +179,9 @@ private:
     QJsonObject buildHistoryRequest(HistoryScope scope) const;
     QList<itl::CallHistoryEntry> currentHistoryEntries() const;
     QList<itl::CallHistoryEntry> recordingHistoryEntries() const;
-    void openRecordingDialog(const QString &audioPath);
+    void openRecordingDialog(const QString &audioPath, bool autoStart = false);
+    void enqueueBackgroundTranscription(const QString &audioPath);
+    void startNextBackgroundTranscription();
     void openTranscriptionDialog(const QStringList &preselectFiles = {},
                                  bool selectAll = false, bool autoStart = false);
     bool historyEntryMatches(const itl::CallHistoryEntry &entry) const;
@@ -205,6 +213,7 @@ private:
     void restoreActiveCallUi();
     void updateCallLegUi(const QString &leg, const QString &state, const QString &detail);
     CallWindow *callWindowForLeg(const QString &leg) const;
+    QString callPeerForLeg(const QString &leg) const;
     QString legForCallWindow(const CallWindow *window) const;
     bool secondLineSessionActive() const;
     bool hasActiveCallSession() const;
@@ -230,6 +239,9 @@ private:
     itl::CommunicatorClient *m_client = nullptr;
     itl::CallManager *m_calls = nullptr;
     itl::MessageNotifyPlayer *m_messageNotify = nullptr;
+    itl::P2pVideoManager *m_p2pVideo = nullptr;
+    bool m_pendingP2pVideo = false;
+    QString m_pendingP2pVideoLeg;
     CallWindow *m_callWindow = nullptr;
     CallWindow *m_waitingCallWindow = nullptr;
     ChatDialog *m_chatDialog = nullptr;
@@ -269,9 +281,11 @@ private:
     QLineEdit *m_recordingsSearchEdit = nullptr;
     QPushButton *m_dialCallBtn = nullptr;
     QPushButton *m_historyPeriodBtn = nullptr;
+    QLabel *m_recordingsFoundLabel = nullptr;
     QButtonGroup *m_filterGroup = nullptr;
     QButtonGroup *m_historyDirGroup = nullptr;
     QButtonGroup *m_historyScopeGroup = nullptr;
+    QButtonGroup *m_recordingsMatchGroup = nullptr;
 
     QHash<QString, ContactEntry> m_contacts;
     QHash<QString, QListWidgetItem *> m_contactItems;
@@ -289,6 +303,7 @@ private:
     HistoryDir m_historyDir = HistoryDir::All;
     HistoryPeriod m_historyPeriod = HistoryPeriod::Week;
     HistoryScope m_historyScope = HistoryScope::Mine;
+    RecordingsMatchMode m_recordingsMatchMode = RecordingsMatchMode::Root;
     QString m_historySearch;
     QString m_recordingsSearch;
     QList<itl::RecordingEntry> m_recordingsCache;
@@ -298,11 +313,18 @@ private:
     QString m_recordingsCacheDirectory;
     QString m_recordingsBuiltDirectory;
     QString m_recordingsBuiltSearch;
+    RecordingsMatchMode m_recordingsBuiltMatchMode = RecordingsMatchMode::Root;
     qint64 m_recordingsCacheDirMtimeMs = -1;
     qint64 m_recordingsBuiltDirMtimeMs = -1;
     QHash<QString, QString> m_transcriptTextCache;
+    QHash<QString, QSet<QString>> m_transcriptExactWords;
+    QHash<QString, QSet<QString>> m_transcriptRootWords;
     bool m_recordingsCacheValid = false;
     bool m_recordingsBuiltValid = false;
+    QThread *m_bgTranscribeThread = nullptr;
+    itl::TinyAsrBatchWorker *m_bgTranscribeWorker = nullptr;
+    QStringList m_bgTranscribeQueue;
+    QString m_bgTranscribeCurrentPath;
     QHash<QString, CallTracking> m_callTracking;
     QString m_demoCallLeg;
     QTimer *m_demoVoiceTimer = nullptr;

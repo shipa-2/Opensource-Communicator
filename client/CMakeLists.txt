@@ -74,6 +74,8 @@ add_executable(opensource-communicator
     src/video/H264Decoder.cpp
     src/video/H264Decoder.h
     src/video/ScreenCapture.cpp
+    src/video/P2pVideoManager.cpp
+    src/video/P2pVideoManager.h
     src/video/ScreenCapture.h
     src/ui/VideoRenderer.cpp
     src/ui/VideoRenderer.h

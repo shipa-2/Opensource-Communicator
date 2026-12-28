@@ -12,7 +12,7 @@ namespace itl {
 // entries are kept in a bounded buffer; export filters them by subsystem.
 class SessionLog {
 public:
-    enum class Scope { All, Media, Network };
+    enum class Scope { All, Media, Network, Transcription };
 
     static void install();
     // Sink for libdatachannel's logger so media diagnostics land in the same buffer.

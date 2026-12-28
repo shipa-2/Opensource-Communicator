@@ -17,6 +17,8 @@ public:
                    const QString &title = {}, const QString &prompt = {},
                    const QString &acceptLabel = {});
 
+    void setPeerPresence(const QHash<QString, QString> &presence);
+
     QString selectedPeer() const;
     QString selectedDisplayName() const;
 
@@ -29,6 +31,7 @@ private:
     QString m_excludePeer;
     QString m_acceptWarningTitle;
     QHash<QString, QString> m_peerNames;
+    QHash<QString, QString> m_peerPresence;
     QLineEdit *m_searchEdit = nullptr;
     QListWidget *m_contactsList = nullptr;
     QPushButton *m_acceptBtn = nullptr;

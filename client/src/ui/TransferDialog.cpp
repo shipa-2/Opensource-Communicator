@@ -3,6 +3,8 @@
 #include "ui/StyleHelper.h"
 
 #include <QAbstractItemView>
+#include <QBrush>
+#include <QColor>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -11,6 +13,35 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+
+namespace {
+QString presenceLabel(const QString &status)
+{
+  const QString value = status.toLower();
+  if (value == QStringLiteral("in-call")) {
+    return QObject::tr("Говорит по телефону");
+  }
+  if (value == QStringLiteral("busy")) {
+    return QObject::tr("Занят");
+  }
+  if (value == QStringLiteral("away")) {
+    return QObject::tr("Нет на месте");
+  }
+  if (value == QStringLiteral("online")) {
+    return QObject::tr("На месте");
+  }
+  if (value == QStringLiteral("offline") || value == QStringLiteral("invisible")) {
+    return QObject::tr("Не в сети");
+  }
+  return {};
+}
+
+bool presenceBlocksTransfer(const QString &status)
+{
+  const QString value = status.toLower();
+  return value == QStringLiteral("in-call") || value == QStringLiteral("busy");
+}
+} // namespace
 
 TransferDialog::TransferDialog(const QHash<QString, QString> &peerNames, const QString &selfPeer,
                                const QString &excludePeer, QWidget *parent, const QString &title,
@@ -56,6 +87,12 @@ TransferDialog::TransferDialog(const QHash<QString, QString> &peerNames, const Q
   itl::applyFormDialogStyle(this);
 }
 
+void TransferDialog::setPeerPresence(const QHash<QString, QString> &presence)
+{
+  m_peerPresence = presence;
+  rebuildList();
+}
+
 void TransferDialog::rebuildList()
 {
   const QString selected = selectedPeer();
@@ -76,11 +113,22 @@ void TransferDialog::rebuildList()
     if (!query.isEmpty() && !name.toLower().contains(query) && !peer.toLower().contains(query)) {
       continue;
     }
-    auto *item = new QListWidgetItem(name);
+    const QString status = m_peerPresence.value(peer);
+    const QString statusText = presenceLabel(status);
+    const bool blocked = presenceBlocksTransfer(status);
+    QString label = name;
+    if (!statusText.isEmpty() && status.toLower() != QStringLiteral("online")) {
+      label += QStringLiteral(" — ") + statusText;
+    }
+    auto *item = new QListWidgetItem(label);
     item->setData(Qt::UserRole, peer);
-    item->setToolTip(peer);
+    item->setToolTip(blocked ? tr("%1: перевод недоступен").arg(statusText) : peer);
+    if (blocked) {
+      item->setFlags(item->flags() & ~(Qt::ItemIsEnabled | Qt::ItemIsSelectable));
+      item->setForeground(QBrush(QColor(150, 150, 150)));
+    }
     m_contactsList->addItem(item);
-    if (peer == selected) {
+    if (peer == selected && !blocked) {
       item->setSelected(true);
       m_contactsList->setCurrentItem(item);
     }
@@ -92,7 +140,10 @@ void TransferDialog::rebuildList()
 QString TransferDialog::selectedPeer() const
 {
   const QListWidgetItem *item = m_contactsList->currentItem();
-  return item ? item->data(Qt::UserRole).toString() : QString();
+  if (!item || !(item->flags() & Qt::ItemIsEnabled)) {
+    return {};
+  }
+  return item->data(Qt::UserRole).toString();
 }
 
 QString TransferDialog::selectedDisplayName() const

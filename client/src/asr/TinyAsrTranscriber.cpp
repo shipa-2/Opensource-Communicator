@@ -90,11 +90,28 @@ QString recordingDisplayName(const QString &baseName)
     return pretty.isEmpty() ? base : pretty;
 }
 
+namespace {
+QString transcriptPathInDirectory(const QDir &dir, const QString &base)
+{
+    const QString asrDirPath = dir.filePath(QStringLiteral("ASR"));
+    const QString asrPath = QDir(asrDirPath).filePath(base + QStringLiteral(".txt"));
+    const QString legacyPath = dir.filePath(base + QStringLiteral(".txt"));
+    // Older builds stored transcripts next to the audio recording. Move them
+    // into the dedicated ASR subdirectory so both are kept separate.
+    if (!QFileInfo::exists(asrPath) && QFileInfo::exists(legacyPath)) {
+        if (QDir(dir).mkpath(QStringLiteral("ASR"))) {
+            QFile::rename(legacyPath, asrPath);
+        }
+    }
+    return asrPath;
+}
+} // namespace
+
 QString recordingTranscriptPath(const QString &audioPath)
 {
     const QFileInfo info(audioPath);
     const QString base = stripTrackSuffix(info.completeBaseName(), nullptr, nullptr);
-    return info.absolutePath() + QLatin1Char('/') + base + QStringLiteral(".txt");
+    return transcriptPathInDirectory(QDir(info.absolutePath()), base);
 }
 
 QList<RecordingEntry> listRecordings(const QString &directory)
@@ -132,7 +149,7 @@ QList<RecordingEntry> listRecordings(const QString &directory)
         const Group &group = it.value();
         RecordingEntry entry;
         entry.title = recordingDisplayName(base);
-        entry.transcriptPath = dir.filePath(base + QStringLiteral(".txt"));
+        entry.transcriptPath = transcriptPathInDirectory(dir, base);
         qint64 fallbackMs = 0;
         for (const QFileInfo &fi : {group.combined, group.manager, group.caller}) {
             if (fi.exists()) {
@@ -234,6 +251,13 @@ QString joinSegmentsText(const QList<TinyAsrSegment> &segments)
 
 bool writeTextFile(const QString &path, const QString &text, QString *error)
 {
+    const QFileInfo pathInfo(path);
+    if (!QDir().mkpath(pathInfo.absolutePath())) {
+        if (error) {
+            *error = QObject::tr("Не удалось создать папку %1").arg(pathInfo.absolutePath());
+        }
+        return false;
+    }
     QFile out(path);
     if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         if (error) {
@@ -314,10 +338,11 @@ bool transcribeWithModels(const tinyasr_models *models,
     if (segments) {
         segments->clear();
     }
-    const auto fail = [error](const QString &message) {
+    const auto fail = [error, &audioPath](const QString &message) {
         if (error) {
             *error = message;
         }
+        qCWarning(lcAsr).noquote() << "Transcription failed:" << audioPath << "-" << message;
         return false;
     };
     const auto isCancelled = [cancel]() { return cancel && cancel->load(); };
@@ -451,6 +476,8 @@ bool transcribeWithModels(const tinyasr_models *models,
     if (segments) {
         *segments = collected;
     }
+    qCInfo(lcAsr).noquote() << "Transcription finished:" << audioPath
+                            << "segments" << collected.size();
     return true;
 }
 
@@ -567,7 +594,14 @@ public:
             writeTextFile(job.outputPath, text, &error);
             if (!error.isEmpty()) {
                 ok = false;
+                qCWarning(lcAsr).noquote() << "Failed to write transcript:"
+                                           << job.outputPath << "-" << error;
             }
+        }
+        if (!ok && !error.isEmpty()) {
+            qCWarning(lcAsr).noquote() << "Transcription job failed:"
+                                       << job.audioPaths.join(QStringLiteral(", "))
+                                       << "-" << error;
         }
         if (m_shared->emitFinished) {
             m_shared->emitFinished(m_jobIndex, job.outputPath,
@@ -690,6 +724,8 @@ void TinyAsrBatchWorker::run()
     if (!models) {
         const QString error = QObject::tr("Не удалось загрузить модель TinyASR: %1")
                                   .arg(QString::fromUtf8(errBuf));
+        qCWarning(lcAsr).noquote() << "Failed to load TinyASR model:"
+                                   << m_modelPath << "-" << error;
         for (int i = 0; i < m_jobs.size(); ++i) {
             emit fileFinished(i, m_jobs.at(i).outputPath, QString(), error);
         }
@@ -758,6 +794,7 @@ void TinyAsrBatchWorker::run()
         }
     }
     pool.waitForDone();
+    qCInfo(lcAsr) << "Batch transcription done";
     tinyasr_free(models);
     emit batchFinished();
 #else

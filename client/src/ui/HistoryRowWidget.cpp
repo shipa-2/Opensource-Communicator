@@ -84,6 +84,15 @@ void HistoryRowWidget::setSelected(bool selected)
   update();
 }
 
+void HistoryRowWidget::setDetailText(const QString &text)
+{
+  if (!m_detailLabel) {
+    return;
+  }
+  m_detailLabel->setText(text);
+  m_detailLabel->setVisible(!text.trimmed().isEmpty());
+}
+
 void HistoryRowWidget::setChromeAlpha(int alpha)
 {
   m_chromeAlpha = qBound(40, alpha, 255);
@@ -178,7 +187,11 @@ void HistoryRowWidget::contextMenuEvent(QContextMenuEvent *event)
   QMenu menu(this);
   itl::applyPopupMenuStyle(&menu);
   if (m_recordingMode) {
-    menu.addAction(tr("Открыть расшифровку"), this, [this]() { emit notesRequested(m_peer); });
+    if (m_hasTranscript) {
+      menu.addAction(tr("Открыть расшифровку"), this, [this]() { emit notesRequested(m_peer); });
+    } else {
+      menu.addAction(tr("Создать расшифровку"), this, [this]() { emit transcribeRequested(m_peer); });
+    }
     menu.exec(event->globalPos());
     event->accept();
     return;

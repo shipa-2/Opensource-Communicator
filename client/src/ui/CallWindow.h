@@ -45,6 +45,7 @@ public:
     void refreshAppearance();
     void appendDtmfDigit(const QString &digit);
     void setVideoCall(bool enabled);
+    void setVideoAvailable(bool available);
     void setVideoSending(bool enabled);
     void setScreenSharing(bool enabled);
     void setVideoBlur(bool enabled);
@@ -88,6 +89,7 @@ private:
     void updateCollapsedMinimumHeight();
     void updateHoldButtonEnabled();
     void updateTelegramButton();
+    void updateStartVideoButton();
     static QString formatDuration(int seconds);
 
     static constexpr int kNormalWidth = 320;
@@ -116,6 +118,7 @@ private:
     QPushButton *m_transferBtn = nullptr;
     QPushButton *m_dtmfToggleBtn = nullptr;
     QPushButton *m_telegramBtn = nullptr;
+    QPushButton *m_startVideoBtn = nullptr;
     QPushButton *m_videoToggleBtn = nullptr;
     QPushButton *m_screenShareBtn = nullptr;
     QPushButton *m_videoBlurBtn = nullptr;
@@ -142,5 +145,6 @@ private:
     QString m_dtmfSent;
     bool m_remoteOnHold = false;
     bool m_videoCall = false;
+    bool m_videoAvailable = false;
     bool m_videoBlur = false;
 };

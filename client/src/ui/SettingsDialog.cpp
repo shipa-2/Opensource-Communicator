@@ -11,6 +11,7 @@
 #include "protocol/CommunicatorClient.h"
 #include "settings/AppSettings.h"
 #include "ui/StyleHelper.h"
+#include "TranscriptionDialog.h"
 #include "update/AppUpdater.h"
 
 #include <QAudioDevice>
@@ -485,15 +486,28 @@ SettingsDialog::SettingsDialog(itl::CommunicatorClient *client, itl::CallManager
   connect(m_recordingCombinedCheck, &QCheckBox::toggled, this, updatePreview);
   updatePreview();
 
-  auto *transcribeBtn = new QPushButton(tr("Расшифровать все звонки"));
-  transcribeBtn->setToolTip(tr("Скачать модель TinyASR (если нужно) и расшифровать все сохранённые записи звонков"));
+  auto *transcribeRow = new QHBoxLayout;
+  auto *transcribeSettingsBtn = new QPushButton(tr("Настройки расшифровки..."));
+  transcribeSettingsBtn->setToolTip(tr("Выбор модели и языка TinyASR, загрузка модели"));
+  connect(transcribeSettingsBtn, &QPushButton::clicked, this, [this]() {
+    auto *dlg = new TranscriptionSettingsDialog(this);
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    dlg->show();
+    dlg->raise();
+    dlg->activateWindow();
+  });
+  transcribeRow->addWidget(transcribeSettingsBtn, 1);
+
+  auto *transcribeBtn = new QPushButton(tr("Расшифровка звонков"));
+  transcribeBtn->setToolTip(tr("Открыть список записей и запустить расшифровку"));
   connect(transcribeBtn, &QPushButton::clicked, this, [this]() {
     // Apply/close Settings first; MainWindow opens a non-modal transcription window
     // so calls and the rest of the communicator remain usable during transcription.
     onAccept();
     emit transcribeAllRequested();
   });
-  recordingLayout->addWidget(transcribeBtn);
+  transcribeRow->addWidget(transcribeBtn, 1);
+  recordingLayout->addLayout(transcribeRow);
 
   recordingLayout->addStretch();
   tabs->addTab(recordingTab, tr("Запись"));
@@ -530,9 +544,12 @@ SettingsDialog::SettingsDialog(itl::CommunicatorClient *client, itl::CallManager
   saveLogMediaBtn->setToolTip(tr("itl.call, itl.audio, itl.media, itl.record и библиотека WebRTC"));
   auto *saveLogNetworkBtn = new QPushButton(tr("Сохранить лог сети и входа"));
   saveLogNetworkBtn->setToolTip(tr("itl.ws и itl.client: соединение, логин, переподключения"));
+  auto *saveLogTranscriptionBtn = new QPushButton(tr("Сохранить лог расшифровки"));
+  saveLogTranscriptionBtn->setToolTip(tr("itl.asr: запуск, прогресс и ошибки расшифровки"));
   diagLayout->addWidget(saveLogAllBtn);
   diagLayout->addWidget(saveLogMediaBtn);
   diagLayout->addWidget(saveLogNetworkBtn);
+  diagLayout->addWidget(saveLogTranscriptionBtn);
   infoLayout->addWidget(diagBox);
 
   auto *updateBox = new QGroupBox(tr("Обновления"));
@@ -568,6 +585,7 @@ SettingsDialog::SettingsDialog(itl::CommunicatorClient *client, itl::CallManager
   connect(saveLogAllBtn, &QPushButton::clicked, this, &SettingsDialog::onSaveLogAll);
   connect(saveLogMediaBtn, &QPushButton::clicked, this, &SettingsDialog::onSaveLogMedia);
   connect(saveLogNetworkBtn, &QPushButton::clicked, this, &SettingsDialog::onSaveLogNetwork);
+  connect(saveLogTranscriptionBtn, &QPushButton::clicked, this, &SettingsDialog::onSaveLogTranscription);
   connect(m_checkUpdatesBtn, &QPushButton::clicked, this, &SettingsDialog::onCheckUpdates);
   connect(m_updateReleaseBtn, &QPushButton::clicked, this, &SettingsDialog::onAutoUpdateRelease);
   connect(m_updatePreReleaseBtn, &QPushButton::clicked, this, &SettingsDialog::onAutoUpdatePreRelease);
@@ -1036,6 +1054,7 @@ void SettingsDialog::saveSessionLog(itl::SessionLog::Scope scope, QWidget *ancho
   switch (scope) {
   case itl::SessionLog::Scope::Media: scopeTag = QStringLiteral("media"); break;
   case itl::SessionLog::Scope::Network: scopeTag = QStringLiteral("network"); break;
+  case itl::SessionLog::Scope::Transcription: scopeTag = QStringLiteral("asr"); break;
   case itl::SessionLog::Scope::All: break;
   }
   if (scopeTag.isEmpty()) {
@@ -1070,6 +1089,11 @@ void SettingsDialog::onSaveLogMedia()
 void SettingsDialog::onSaveLogNetwork()
 {
   saveSessionLog(itl::SessionLog::Scope::Network, qobject_cast<QPushButton *>(sender()));
+}
+
+void SettingsDialog::onSaveLogTranscription()
+{
+  saveSessionLog(itl::SessionLog::Scope::Transcription, qobject_cast<QPushButton *>(sender()));
 }
 
 void SettingsDialog::setUpdateStatusBar(itl::AppUpdater::Phase phase, const QString &detail)

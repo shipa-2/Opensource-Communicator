@@ -33,7 +33,7 @@ public:
     static QString vadPath();
     static QString paraPath();
 
-    bool isPackReady(const QString &packId) const;
+    static bool isPackReady(const QString &packId);
     void downloadPack(const QString &packId);
     bool isBusy() const { return m_reply != nullptr; }
 
