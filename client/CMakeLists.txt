@@ -20,6 +20,16 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC ON)
 
+option(OSC_USE_CCACHE "Use ccache when available" ON)
+if(OSC_USE_CCACHE AND NOT CMAKE_C_COMPILER_LAUNCHER AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+    find_program(CCACHE_EXECUTABLE ccache)
+    if(CCACHE_EXECUTABLE)
+        set(CMAKE_C_COMPILER_LAUNCHER "${CCACHE_EXECUTABLE}")
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_EXECUTABLE}")
+        message(STATUS "ccache: enabled (${CCACHE_EXECUTABLE})")
+    endif()
+endif()
+
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type (Debug or Release)" FORCE)
     set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS Debug Release RelWithDebInfo MinSizeRel)
@@ -192,18 +202,24 @@ if(OSC_WITH_TINYASR)
             set(TINYASR_LIBRARY "${TINYASR_TARGET_DIR}/release/libtinyasr.a")
         endif()
         file(GLOB_RECURSE TINYASR_RUST_SOURCES CONFIGURE_DEPENDS
-            "${TINYASR_DIR}/src/*.rs" "${TINYASR_DIR}/Cargo.toml")
+            "${TINYASR_DIR}/src/*.rs" "${TINYASR_DIR}/Cargo.toml" "${TINYASR_DIR}/Cargo.lock")
+        set(TINYASR_STAMP "${TINYASR_TARGET_DIR}/.osc-source-hash")
         add_custom_command(
-            OUTPUT "${TINYASR_LIBRARY}"
-            COMMAND "${CARGO_EXECUTABLE}" build --release --features c-api
-                    --manifest-path "${TINYASR_DIR}/Cargo.toml"
-                    --target-dir "${TINYASR_TARGET_DIR}"
-            DEPENDS ${TINYASR_RUST_SOURCES}
+            OUTPUT "${TINYASR_STAMP}"
+            COMMAND "${CMAKE_COMMAND}"
+                    "-DCARGO=${CARGO_EXECUTABLE}"
+                    "-DMANIFEST=${TINYASR_DIR}/Cargo.toml"
+                    "-DTARGET_DIR=${TINYASR_TARGET_DIR}"
+                    "-DLIBRARY=${TINYASR_LIBRARY}"
+                    "-DSTAMP=${TINYASR_STAMP}"
+                    "-DSRC_ROOT=${TINYASR_DIR}"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/BuildTinyAsr.cmake"
+            DEPENDS ${TINYASR_RUST_SOURCES} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/BuildTinyAsr.cmake"
             WORKING_DIRECTORY "${TINYASR_DIR}"
             COMMENT "Building TinyASR static library"
             VERBATIM
         )
-        add_custom_target(tinyasr_build DEPENDS "${TINYASR_LIBRARY}")
+        add_custom_target(tinyasr_build DEPENDS "${TINYASR_STAMP}")
         add_library(tinyasr STATIC IMPORTED GLOBAL)
         set_target_properties(tinyasr PROPERTIES IMPORTED_LOCATION "${TINYASR_LIBRARY}")
         add_dependencies(tinyasr tinyasr_build)

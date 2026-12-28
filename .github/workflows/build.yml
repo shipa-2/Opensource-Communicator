@@ -29,6 +29,9 @@ jobs:
       LIBDATACHANNEL_VERSION: v0.24.5
       PREFIX: /tmp/osc-deps
       BUILD_TYPE: ${{ matrix.build_type }}
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPRESS: "true"
+      CCACHE_MAXSIZE: 512M
     steps:
       - uses: actions/checkout@v4
 
@@ -49,9 +52,18 @@ jobs:
             mingw-w64-ucrt-x86_64-openh264
             mingw-w64-ucrt-x86_64-ffmpeg
             mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-ccache
             zip
 
+      - name: Cache libdatachannel
+        id: cache-libdatachannel
+        uses: actions/cache@v4
+        with:
+          path: C:\msys64\tmp\osc-deps
+          key: windows-ucrt64-libdatachannel-${{ env.LIBDATACHANNEL_VERSION }}
+
       - name: Build libdatachannel
+        if: steps.cache-libdatachannel.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           export PATH=/ucrt64/bin:$PATH
@@ -71,6 +83,22 @@ jobs:
           cmake --build /tmp/libdatachannel/build
           cmake --install /tmp/libdatachannel/build
 
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: windows-ucrt64-${{ matrix.build_type }}-ccache-${{ hashFiles('client/CMakeLists.txt', 'client/src/**/*', 'client/third_party/tinyasr/**/*') }}
+          restore-keys: |
+            windows-ucrt64-${{ matrix.build_type }}-ccache-
+
+      - name: Cache TinyASR build
+        uses: actions/cache@v4
+        with:
+          path: client/build-win64/tinyasr-target
+          key: windows-ucrt64-tinyasr-${{ matrix.build_type }}-${{ hashFiles('client/third_party/tinyasr/**') }}
+          restore-keys: |
+            windows-ucrt64-tinyasr-${{ matrix.build_type }}-
+
       - name: Build application
         run: |
           set -euo pipefail
@@ -78,6 +106,8 @@ jobs:
           export PKG_CONFIG_PATH=/ucrt64/lib/pkgconfig
           cmake -S client -B client/build-win64 -G Ninja \
             -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             "-DCMAKE_PREFIX_PATH=${PREFIX}:/ucrt64"
           cmake --build client/build-win64
 
@@ -131,6 +161,9 @@ jobs:
     env:
       BUILD_TYPE: ${{ matrix.build_type }}
       PREFIX: /tmp/osc-deps
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPRESS: "true"
+      CCACHE_MAXSIZE: 512M
     steps:
       - uses: actions/checkout@v4
 
@@ -151,7 +184,8 @@ jobs:
             libssl-dev \
             libopus-dev \
             libopenh264-dev \
-            patchelf
+            patchelf \
+            ccache
 
       - name: Cache libdatachannel
         id: cache-libdatachannel
@@ -180,11 +214,29 @@ jobs:
           cmake --build /tmp/libdatachannel/build
           cmake --install /tmp/libdatachannel/build
 
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: linux-ubuntu24-${{ matrix.build_type }}-ccache-${{ hashFiles('client/CMakeLists.txt', 'client/src/**/*', 'client/third_party/tinyasr/**/*') }}
+          restore-keys: |
+            linux-ubuntu24-${{ matrix.build_type }}-ccache-
+
+      - name: Cache TinyASR build
+        uses: actions/cache@v4
+        with:
+          path: client/build-linux/tinyasr-target
+          key: linux-ubuntu24-tinyasr-${{ matrix.build_type }}-${{ hashFiles('client/third_party/tinyasr/**') }}
+          restore-keys: |
+            linux-ubuntu24-tinyasr-${{ matrix.build_type }}-
+
       - name: Build application
         run: |
           set -euo pipefail
           cmake -S client -B client/build-linux -G Ninja \
             -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_PREFIX_PATH="$PREFIX" \
             -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/dist/AppDir/usr"
           cmake --build client/build-linux -j"$(nproc)"
