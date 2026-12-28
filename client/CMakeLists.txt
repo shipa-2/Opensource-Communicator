@@ -206,6 +206,7 @@ if(OSC_WITH_TINYASR)
         set(TINYASR_STAMP "${TINYASR_TARGET_DIR}/.osc-source-hash")
         add_custom_command(
             OUTPUT "${TINYASR_STAMP}"
+            BYPRODUCTS "${TINYASR_LIBRARY}"
             COMMAND "${CMAKE_COMMAND}"
                     "-DCARGO=${CARGO_EXECUTABLE}"
                     "-DMANIFEST=${TINYASR_DIR}/Cargo.toml"
@@ -219,7 +220,7 @@ if(OSC_WITH_TINYASR)
             COMMENT "Building TinyASR static library"
             VERBATIM
         )
-        add_custom_target(tinyasr_build DEPENDS "${TINYASR_STAMP}")
+        add_custom_target(tinyasr_build DEPENDS "${TINYASR_STAMP}" "${TINYASR_LIBRARY}")
         add_library(tinyasr STATIC IMPORTED GLOBAL)
         set_target_properties(tinyasr PROPERTIES IMPORTED_LOCATION "${TINYASR_LIBRARY}")
         add_dependencies(tinyasr tinyasr_build)
