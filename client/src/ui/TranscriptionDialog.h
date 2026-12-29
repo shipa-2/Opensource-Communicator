@@ -8,6 +8,7 @@
 #include <QStringList>
 #include <QVector>
 
+class QCheckBox;
 class QCloseEvent;
 class QComboBox;
 class QLabel;
@@ -40,6 +41,7 @@ private:
     itl::TinyAsrModelManager *m_models = nullptr;
     QComboBox *m_packCombo = nullptr;
     QComboBox *m_langCombo = nullptr;
+    QCheckBox *m_autoAfterCallCheck = nullptr;
     QLabel *m_modelStatusLabel = nullptr;
     QLabel *m_statusLabel = nullptr;
     QPushButton *m_downloadBtn = nullptr;

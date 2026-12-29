@@ -1347,9 +1347,26 @@ void CallManager::releasePeer(const QString &leg)
 
 void CallManager::teardownCall(const QString &leg)
 {
+  if (!m_calls.contains(leg)) {
+    return;
+  }
   const bool incoming = m_calls.value(leg).incoming;
   cancelPublishFallback(leg);
-  releasePeer(leg);
+
+  // Detach the call from active state synchronously, but close the native
+  // PeerConnection and camera on the next event-loop turn. libdatachannel
+  // shutdown and QCamera teardown can take 1-2 s and used to delay closing
+  // the call window after hangup / remote termination.
+  PeerContext ctx;
+  const bool hadPeer = m_peers.contains(leg);
+  if (hadPeer) {
+    ctx = m_peers.take(leg);
+    if (ctx.pc) {
+      ctx.pc->resetCallbacks();
+    }
+  }
+  const bool hadVideoCapture = m_videoCaptureLeg == leg;
+
   m_calls.remove(leg);
   m_recordingNames.remove(leg);
   m_srtpAuthFailureHits.remove(leg);
@@ -1369,6 +1386,27 @@ void CallManager::teardownCall(const QString &leg)
     stopRingback();
   }
   onCallSessionEnded();
+
+  if (hadPeer || hadVideoCapture) {
+    QTimer::singleShot(0, this, [this, leg, ctx = std::move(ctx)]() mutable {
+      if (ctx.pc) {
+        try {
+          ctx.pc->close();
+        } catch (const std::exception &e) {
+          qCWarning(lcCall) << "PeerConnection close failed for" << leg << ":" << e.what();
+        }
+        ctx.pc.reset();
+      }
+      if (m_videoCaptureLeg == leg) {
+        stopVideoCapture();
+      }
+      if (m_videoCaptureLeg.isEmpty()) {
+        m_screenSharing = false;
+        m_videoBlur = false;
+        m_videoDecoder.close();
+      }
+    });
+  }
 }
 
 void CallManager::handleServerCallEvent(const QString &leg, const QString &what, const QJsonObject &payload)

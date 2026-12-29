@@ -17,6 +17,14 @@ Q_LOGGING_CATEGORY(lcScreenCap, "itl.video.screencap")
 
 namespace itl {
 
+namespace {
+bool isWaylandSession()
+{
+    return QGuiApplication::platformName().startsWith(QStringLiteral("wayland"),
+                                                      Qt::CaseInsensitive);
+}
+} // namespace
+
 ScreenCapture::ScreenCapture(QObject *parent)
     : QObject(parent)
 {
@@ -33,21 +41,24 @@ bool ScreenCapture::start(int width, int height, int fps, const QString &screenN
         return true;
     }
 
+    const bool wayland = isWaylandSession();
     m_screen = nullptr;
-    if (!screenName.isEmpty()) {
-        for (QScreen *screen : QGuiApplication::screens()) {
-            if (screen && screen->name() == screenName) {
-                m_screen = screen;
-                break;
+    if (!wayland) {
+        if (!screenName.isEmpty()) {
+            for (QScreen *screen : QGuiApplication::screens()) {
+                if (screen && screen->name() == screenName) {
+                    m_screen = screen;
+                    break;
+                }
             }
         }
-    }
-    if (!m_screen) {
-        m_screen = QGuiApplication::primaryScreen();
-    }
-    if (!m_screen) {
-        qCWarning(lcScreenCap) << "No screen available for capture";
-        return false;
+        if (!m_screen) {
+            m_screen = QGuiApplication::primaryScreen();
+        }
+        if (!m_screen) {
+            qCWarning(lcScreenCap) << "No screen available for capture";
+            return false;
+        }
     }
 
     m_width = qMax(2, width & ~1);
@@ -56,7 +67,11 @@ bool ScreenCapture::start(int width, int height, int fps, const QString &screenN
     m_screenCapture = new QScreenCapture(this);
     m_captureSession = new QMediaCaptureSession(this);
     m_videoSink = new QVideoSink(this);
-    m_screenCapture->setScreen(m_screen);
+    // On Wayland leave the source unset: QScreenCapture uses the
+    // xdg-desktop-portal ScreenCast picker so the user chooses monitor/window.
+    if (!wayland && m_screen) {
+        m_screenCapture->setScreen(m_screen);
+    }
     m_captureSession->setScreenCapture(m_screenCapture);
     m_captureSession->setVideoSink(m_videoSink);
     connect(m_videoSink, &QVideoSink::videoFrameChanged,
@@ -95,7 +110,8 @@ bool ScreenCapture::start(int width, int height, int fps, const QString &screenN
     m_fallbackTimer->start(qMax(1, 1000 / qMax(1, fps)));
 #endif
 
-    qCInfo(lcScreenCap) << "Screen capture requested:" << m_screen->name()
+    qCInfo(lcScreenCap) << "Screen capture requested:"
+                        << (wayland ? QStringLiteral("wayland-portal") : m_screen->name())
                         << m_width << "x" << m_height << "target" << fps << "fps";
     return true;
 }

@@ -112,14 +112,19 @@ void P2pVideoManager::setActiveCall(const QString &leg, const QString &peer)
   }
   m_activeLeg = leg;
   m_activePeer = normalized;
-  if (!m_pendingOfferPayload.isEmpty() && peersEqual(m_pendingOfferPeer, normalized)) {
-    const QString pendingPeer = m_pendingOfferPeer;
-    const QByteArray payload = m_pendingOfferPayload;
-    m_pendingOfferPeer.clear();
-    m_pendingOfferPayload.clear();
-    QTimer::singleShot(0, this, [this, pendingPeer, payload]() {
-      handleSignalPayload(pendingPeer, payload);
-    });
+  if (!m_pendingOfferPayload.isEmpty()) {
+    if (peersEqual(m_pendingOfferPeer, normalized)) {
+      const QString pendingPeer = m_pendingOfferPeer;
+      const QByteArray payload = m_pendingOfferPayload;
+      m_pendingOfferPeer.clear();
+      m_pendingOfferPayload.clear();
+      QTimer::singleShot(0, this, [this, pendingPeer, payload]() {
+        handleSignalPayload(pendingPeer, payload);
+      });
+    } else {
+      m_pendingOfferPeer.clear();
+      m_pendingOfferPayload.clear();
+    }
   }
 }
 
@@ -392,6 +397,11 @@ void P2pVideoManager::configurePeerConnection(Session &session)
   if (!localIp.isEmpty()) {
     config.bindAddress = localIp.toStdString();
   }
+  // Public STUN lets the two clients discover their NAT-mapped addresses for
+  // direct P2P video even when they are on different LANs.
+  config.iceServers.emplace_back("stun:stun.sipnet.ru:3478");
+  config.iceServers.emplace_back("stun:stun.l.google.com:19302");
+  config.iceServers.emplace_back("stun:stun.cloudflare.com:3478");
 
   session.pc = std::make_shared<rtc::PeerConnection>(config);
   const QString sid = session.sid;

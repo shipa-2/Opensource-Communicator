@@ -220,7 +220,7 @@ if(OSC_WITH_TINYASR)
             COMMENT "Building TinyASR static library"
             VERBATIM
         )
-        add_custom_target(tinyasr_build DEPENDS "${TINYASR_STAMP}" "${TINYASR_LIBRARY}")
+        add_custom_target(tinyasr_build DEPENDS "${TINYASR_STAMP}")
         add_library(tinyasr STATIC IMPORTED GLOBAL)
         set_target_properties(tinyasr PROPERTIES IMPORTED_LOCATION "${TINYASR_LIBRARY}")
         add_dependencies(tinyasr tinyasr_build)

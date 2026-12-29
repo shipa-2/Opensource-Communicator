@@ -49,6 +49,8 @@ class CommunicatorClient;
 class CallManager;
 class MessageNotifyPlayer;
 class P2pVideoManager;
+class ScreenCapture;
+class VideoCapture;
 }
 
 class MainWindow : public QMainWindow {
@@ -181,6 +183,7 @@ private:
     QList<itl::CallHistoryEntry> recordingHistoryEntries() const;
     void openRecordingDialog(const QString &audioPath, bool autoStart = false);
     void enqueueBackgroundTranscription(const QString &audioPath);
+    void maybeAutoTranscribeRecording(const QString &recordingPath);
     void startNextBackgroundTranscription();
     void openTranscriptionDialog(const QStringList &preselectFiles = {},
                                  bool selectAll = false, bool autoStart = false);
@@ -202,7 +205,14 @@ private:
     void stopDemoCallSimulation();
     void cancelDemoIncomingCallRequest();
     void startDemoVoiceSimulation();
-    void startDemoCallSimulation(const QString &peer, const QString &displayName, const QString &detail);
+    void startDemoCallSimulation(const QString &peer, const QString &displayName, const QString &detail,
+                                 bool videoCall = false);
+    void startDemoVideoSimulation();
+    void stopDemoVideoSimulation();
+    void setDemoVideoSending(bool enabled);
+    void setDemoVideoScreenSharing(bool enabled);
+    void updateDemoVideoLocalFrame(const QImage &frame);
+    void renderDemoRemoteVideoFrame();
     void startDemoIncomingCallSimulation(const QString &peer, const QString &displayName, const QString &detail);
     void beginCallTracking(const QString &leg, const QString &peer, const QString &displayName, bool incoming);
     void markCallConnected(const QString &leg);
@@ -214,6 +224,7 @@ private:
     void updateCallLegUi(const QString &leg, const QString &state, const QString &detail);
     CallWindow *callWindowForLeg(const QString &leg) const;
     QString callPeerForLeg(const QString &leg) const;
+    QString oscPeerForCallPeer(const QString &peer) const;
     QString legForCallWindow(const CallWindow *window) const;
     bool secondLineSessionActive() const;
     bool hasActiveCallSession() const;
@@ -331,6 +342,16 @@ private:
     QTimer *m_demoIncomingCallTimer = nullptr;
     QString m_demoIncomingCallPeer;
     QTimer *m_demoOscDiscoverTimer = nullptr;
+    itl::VideoCapture *m_demoVideoCapture = nullptr;
+    itl::ScreenCapture *m_demoScreenCapture = nullptr;
+    QTimer *m_demoVideoTimer = nullptr;
+    QByteArray m_demoCameraId;
+    QString m_demoScreenName;
+    bool m_demoVideoCall = false;
+    bool m_demoVideoSending = false;
+    bool m_demoScreenSharing = false;
+    bool m_demoVideoBlur = false;
+    int m_demoVideoFrameIndex = 0;
     QPointer<TranscriptionDialog> m_transcriptionDialog;
     QPointer<SettingsDialog> m_settingsDialog;
     bool m_demoVoiceActive = false;

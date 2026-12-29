@@ -18,6 +18,14 @@
 #include <QVideoFrame>
 #include <QVideoSink>
 
+namespace {
+bool isWaylandSession()
+{
+  return QGuiApplication::platformName().startsWith(QStringLiteral("wayland"),
+                                                    Qt::CaseInsensitive);
+}
+} // namespace
+
 VideoSourceDialog::VideoSourceDialog(bool screensOnly, QWidget *parent)
     : QDialog(parent)
     , m_screensOnly(screensOnly)
@@ -31,14 +39,12 @@ VideoSourceDialog::VideoSourceDialog(bool screensOnly, QWidget *parent)
   root->setSpacing(10);
 
   auto *form = itl::createDialogForm();
-#ifdef Q_OS_WIN
   if (!m_screensOnly) {
     m_sourceTypeCombo = new QComboBox;
     m_sourceTypeCombo->addItem(tr("Камера"), static_cast<int>(SourceType::Camera));
     m_sourceTypeCombo->addItem(tr("Экран"), static_cast<int>(SourceType::Screen));
     form->addRow(tr("Источник"), m_sourceTypeCombo);
   }
-#endif
   m_deviceLabel = new QLabel(tr("Камера"));
   m_deviceCombo = new QComboBox;
   form->addRow(m_deviceLabel, m_deviceCombo);
@@ -56,7 +62,6 @@ VideoSourceDialog::VideoSourceDialog(bool screensOnly, QWidget *parent)
   connect(ok, &QPushButton::clicked, this, &QDialog::accept);
   connect(m_deviceCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
           this, &VideoSourceDialog::restartPreview);
-#ifdef Q_OS_WIN
   if (m_sourceTypeCombo) {
     connect(m_sourceTypeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, [this]() {
@@ -64,7 +69,6 @@ VideoSourceDialog::VideoSourceDialog(bool screensOnly, QWidget *parent)
               restartPreview();
             });
   }
-#endif
 
   itl::applyFormDialogStyle(this);
   populateSources();
@@ -88,13 +92,9 @@ QString VideoSourceDialog::screenName() const
 
 bool VideoSourceDialog::screenSelected() const
 {
-#ifdef Q_OS_WIN
   return m_screensOnly
       || (m_sourceTypeCombo
           && static_cast<SourceType>(m_sourceTypeCombo->currentData().toInt()) == SourceType::Screen);
-#else
-  return false;
-#endif
 }
 
 void VideoSourceDialog::done(int result)
@@ -109,9 +109,15 @@ void VideoSourceDialog::populateSources()
   m_deviceCombo->clear();
   if (screenSelected()) {
     m_deviceLabel->setText(tr("Экран"));
-    for (QScreen *screen : QGuiApplication::screens()) {
-      if (screen) {
-        m_deviceCombo->addItem(screen->name(), screen->name());
+    if (isWaylandSession()) {
+      // Wayland screen sharing goes through xdg-desktop-portal; the system
+      // picker (monitor/window) is shown when capture actually starts.
+      m_deviceCombo->addItem(tr("Системный выбор Wayland (монитор или окно)"), QString());
+    } else {
+      for (QScreen *screen : QGuiApplication::screens()) {
+        if (screen) {
+          m_deviceCombo->addItem(screen->name(), screen->name());
+        }
       }
     }
   } else {
@@ -135,6 +141,10 @@ void VideoSourceDialog::restartPreview()
     return;
   }
   if (screenSelected()) {
+    if (isWaylandSession()) {
+      m_preview->setPlaceholderText(tr("Экран будет выбран в системном окне Wayland"));
+      return;
+    }
     startScreenPreview();
   } else {
     startCameraPreview();

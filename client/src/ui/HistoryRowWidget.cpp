@@ -184,27 +184,30 @@ void HistoryRowWidget::paintEvent(QPaintEvent *event)
 
 void HistoryRowWidget::contextMenuEvent(QContextMenuEvent *event)
 {
-  QMenu menu(this);
-  itl::applyPopupMenuStyle(&menu);
+  // Non-blocking popup instead of exec(): nested event loops in item widgets
+  // made the main window look frozen while the menu was open.
+  auto *menu = new QMenu(this);
+  connect(menu, &QMenu::aboutToHide, menu, &QObject::deleteLater);
+  itl::applyPopupMenuStyle(menu);
   if (m_recordingMode) {
     if (m_hasTranscript) {
-      menu.addAction(tr("Открыть расшифровку"), this, [this]() { emit notesRequested(m_peer); });
+      menu->addAction(tr("Открыть расшифровку"), this, [this]() { emit notesRequested(m_peer); });
     } else {
-      menu.addAction(tr("Создать расшифровку"), this, [this]() { emit transcribeRequested(m_peer); });
+      menu->addAction(tr("Создать расшифровку"), this, [this]() { emit transcribeRequested(m_peer); });
     }
-    menu.exec(event->globalPos());
+    menu->popup(event->globalPos());
     event->accept();
     return;
   }
-  menu.addAction(tr("Позвонить"), this, [this]() { emit callRequested(m_peer); });
-  menu.addAction(tr("Сообщение"), this, [this]() { emit chatRequested(m_peer); });
-  menu.addAction(tr("Заметка"), this, [this]() { emit notesRequested(m_peer); });
+  menu->addAction(tr("Позвонить"), this, [this]() { emit callRequested(m_peer); });
+  menu->addAction(tr("Сообщение"), this, [this]() { emit chatRequested(m_peer); });
+  menu->addAction(tr("Заметка"), this, [this]() { emit notesRequested(m_peer); });
   if (itl::ChatManager::isPhonePeer(m_peer)) {
-    menu.addSeparator();
-    menu.addAction(tr("Скопировать номер"), this,
-                   [this]() { emit copyNumberRequested(m_peer); });
+    menu->addSeparator();
+    menu->addAction(tr("Скопировать номер"), this,
+                    [this]() { emit copyNumberRequested(m_peer); });
   }
-  menu.exec(event->globalPos());
+  menu->popup(event->globalPos());
   event->accept();
 }
 

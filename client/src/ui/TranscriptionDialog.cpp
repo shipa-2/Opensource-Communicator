@@ -5,6 +5,7 @@
 #include "settings/AppSettings.h"
 #include "ui/StyleHelper.h"
 
+#include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDir>
@@ -60,7 +61,7 @@ TranscriptionSettingsDialog::TranscriptionSettingsDialog(QWidget *parent)
     setObjectName(QStringLiteral("transcriptionSettingsDialog"));
     setModal(false);
     setWindowModality(Qt::NonModal);
-    resize(520, 260);
+    resize(520, 290);
 
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(16, 16, 16, 16);
@@ -79,6 +80,12 @@ TranscriptionSettingsDialog::TranscriptionSettingsDialog(QWidget *parent)
     m_langCombo->setMinimumWidth(120);
     form->addRow(tr("Язык:"), m_langCombo);
     layout->addLayout(form);
+
+    m_autoAfterCallCheck = new QCheckBox(tr("Расшифровывать после звонка"));
+    m_autoAfterCallCheck->setToolTip(tr("Автоматически запускать расшифровку новой записи после завершения звонка, если модель загружена и выбрана"));
+    m_autoAfterCallCheck->setChecked(
+        QSettings().value(QStringLiteral("asrAutoTranscribeAfterCall"), false).toBool());
+    layout->addWidget(m_autoAfterCallCheck);
 
     QSettings settings;
     const QString savedPack = settings.value(QStringLiteral("asrModelId")).toString();
@@ -121,6 +128,10 @@ TranscriptionSettingsDialog::TranscriptionSettingsDialog(QWidget *parent)
     connect(m_langCombo, &QComboBox::currentIndexChanged, this, [this]() {
         QSettings s;
         s.setValue(QStringLiteral("asrLanguage"), m_langCombo->currentData().toString());
+    });
+    connect(m_autoAfterCallCheck, &QCheckBox::toggled, this, [](bool checked) {
+        QSettings s;
+        s.setValue(QStringLiteral("asrAutoTranscribeAfterCall"), checked);
     });
     connect(m_downloadBtn, &QPushButton::clicked, this, &TranscriptionSettingsDialog::onDownloadClicked);
     connect(m_closeBtn, &QPushButton::clicked, this, &QDialog::close);

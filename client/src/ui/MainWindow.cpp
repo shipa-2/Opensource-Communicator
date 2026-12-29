@@ -34,6 +34,8 @@
 #include "ui/ThemeHelper.h"
 #include "ui/VideoSourceDialog.h"
 #include "video/P2pVideoManager.h"
+#include "video/ScreenCapture.h"
+#include "video/VideoCapture.h"
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QLabel>
@@ -104,6 +106,12 @@ namespace {
 
 constexpr QLatin1String kDemoCallLeg("demo-call");
 constexpr QLatin1String kDemoSecondCallLeg("demo-call-2");
+
+bool isWaylandScreenPortal()
+{
+  return QGuiApplication::platformName().startsWith(QStringLiteral("wayland"),
+                                                    Qt::CaseInsensitive);
+}
 
 int countDigits(const QString &value)
 {
@@ -806,6 +814,28 @@ MainWindow::MainWindow(itl::CommunicatorClient *client, itl::CallManager *calls,
     , m_chatDialog(new ChatDialog(client, this))
 {
   m_p2pVideo = new itl::P2pVideoManager(m_client->chat(), &m_client->appSettings(), this);
+  m_demoVideoCapture = new itl::VideoCapture(this);
+  m_demoScreenCapture = new itl::ScreenCapture(this);
+  connect(m_demoVideoCapture, &itl::VideoCapture::frameReady,
+          this, &MainWindow::updateDemoVideoLocalFrame);
+  connect(m_demoScreenCapture, &itl::ScreenCapture::frameReady,
+          this, &MainWindow::updateDemoVideoLocalFrame);
+  connect(m_demoVideoCapture, &itl::VideoCapture::error, this, [this](const QString &message) {
+    if (m_demoMode && m_demoVideoCall) {
+      onStatusMessage(tr("Тестовый видеозвонок: %1").arg(message));
+      m_demoVideoSending = false;
+      m_callWindow->setVideoSending(false);
+    }
+  });
+  connect(m_demoScreenCapture, &itl::ScreenCapture::error, this, [this](const QString &message) {
+    if (m_demoMode && m_demoVideoCall) {
+      onStatusMessage(tr("Тестовый видеозвонок: %1").arg(message));
+      m_demoScreenSharing = false;
+      m_demoVideoSending = false;
+      m_callWindow->setScreenSharing(false);
+      m_callWindow->setVideoSending(false);
+    }
+  });
   setupWaitingCallWindow();
   setWindowTitle(tr("OpenSource Communicator"));
   setProperty("itlNoMaximize", true);
@@ -1271,14 +1301,19 @@ MainWindow::MainWindow(itl::CommunicatorClient *client, itl::CallManager *calls,
     if (m_activeLeg.isEmpty()) {
       return;
     }
+    if (m_demoMode) {
+      setDemoVideoSending(enabled);
+      return;
+    }
     const QString peer = callPeerForLeg(m_activeLeg);
-    const bool oscPeer = !m_demoMode && m_client->chat()->isOscPeer(peer);
-    if (oscPeer) {
+    const QString oscPeer = oscPeerForCallPeer(peer);
+    if (!oscPeer.isEmpty()) {
       if (!enabled) {
         m_p2pVideo->setSending(m_activeLeg, false);
         return;
       }
       if (!m_p2pVideo->hasSession(m_activeLeg)) {
+        m_p2pVideo->setActiveCall(m_activeLeg, oscPeer);
         m_callWindow->setVideoCall(true);
         m_callWindow->setVideoSending(true);
         m_p2pVideo->startVideo(m_activeLeg);
@@ -1293,33 +1328,51 @@ MainWindow::MainWindow(itl::CommunicatorClient *client, itl::CallManager *calls,
     if (m_activeLeg.isEmpty()) {
       return;
     }
+    if (m_demoMode) {
+      if (enabled && !isWaylandScreenPortal()) {
+        VideoSourceDialog sourceDialog(/*screensOnly=*/true, this);
+        if (sourceDialog.exec() != QDialog::Accepted) {
+          m_callWindow->setScreenSharing(false);
+          return;
+        }
+        m_demoScreenName = sourceDialog.screenName();
+      } else if (enabled) {
+        m_demoScreenName.clear();
+      }
+      setDemoVideoScreenSharing(enabled);
+      return;
+    }
     if (m_p2pVideo->hasSession(m_activeLeg)) {
-#ifdef Q_OS_WIN
-      if (enabled) {
+      if (enabled && !isWaylandScreenPortal()) {
         VideoSourceDialog sourceDialog(/*screensOnly=*/true, this);
         if (sourceDialog.exec() != QDialog::Accepted) {
           m_callWindow->setScreenSharing(false);
           return;
         }
         m_p2pVideo->setVideoSource({}, sourceDialog.screenName(), true);
+      } else if (enabled) {
+        m_p2pVideo->setVideoSource({}, {}, true);
       }
-#endif
       m_p2pVideo->setScreenSharing(m_activeLeg, enabled);
       return;
     }
-#ifdef Q_OS_WIN
-    if (enabled) {
+    if (enabled && !isWaylandScreenPortal()) {
       VideoSourceDialog sourceDialog(/*screensOnly=*/true, this);
       if (sourceDialog.exec() != QDialog::Accepted) {
         m_callWindow->setScreenSharing(false);
         return;
       }
       m_calls->setVideoSource({}, sourceDialog.screenName(), true);
+    } else if (enabled) {
+      m_calls->setVideoSource({}, {}, true);
     }
-#endif
     m_calls->setScreenSharing(m_activeLeg, enabled);
   });
   connect(m_callWindow, &CallWindow::videoBlurRequested, this, [this](bool enabled) {
+    if (m_demoMode) {
+      m_demoVideoBlur = enabled;
+      return;
+    }
     if (m_p2pVideo->hasSession(m_activeLeg)) {
       m_p2pVideo->setVideoBlur(enabled);
     } else {
@@ -1428,6 +1481,7 @@ MainWindow::MainWindow(itl::CommunicatorClient *client, itl::CallManager *calls,
   connect(m_calls, &itl::CallManager::callStateChanged, this, &MainWindow::onCallStateChanged);
   connect(m_calls, &itl::CallManager::callRecordingFinished, this, [this](const QString &path) {
     onStatusMessage(tr("Запись сохранена: %1").arg(path));
+    maybeAutoTranscribeRecording(path);
   });
   connect(m_calls, &itl::CallManager::remoteAudioStarted, this, [this](const QString &leg) {
     markCallConnected(leg);
@@ -2891,6 +2945,54 @@ void MainWindow::enqueueBackgroundTranscription(const QString &audioPath)
   }
 }
 
+void MainWindow::maybeAutoTranscribeRecording(const QString &recordingPath)
+{
+  QSettings settings;
+  if (!settings.value(QStringLiteral("asrAutoTranscribeAfterCall"), false).toBool()) {
+    return;
+  }
+  if (recordingPath.isEmpty() || !QFileInfo::exists(recordingPath)
+      || !itl::tinyAsrAvailable()) {
+    return;
+  }
+  const QString packId = resolvedAsrPackId();
+  if (!itl::TinyAsrModelManager::isPackReady(packId)
+      || resolvedAsrLanguage(packId).isEmpty()) {
+    return;
+  }
+
+  QString directory = m_client->appSettings().recordingDirectory().trimmed();
+  if (directory.isEmpty()) {
+    directory = itl::AppSettings::defaultRecordingDirectory();
+  }
+  const QList<itl::RecordingEntry> recordings = itl::listRecordings(directory);
+  const QString transcriptPath = itl::recordingTranscriptPath(recordingPath);
+  QString audioPath;
+  for (const itl::RecordingEntry &entry : recordings) {
+    if (entry.transcriptPath == transcriptPath
+        || entry.primaryAudioPath == recordingPath
+        || entry.audioPaths.contains(recordingPath)) {
+      if (recordingHasTranscript(entry)) {
+        return;
+      }
+      audioPath = entry.primaryAudioPath;
+      break;
+    }
+  }
+  if (audioPath.isEmpty()) {
+    audioPath = recordingPath;
+  }
+  if (!m_bgTranscribeQueue.contains(audioPath)) {
+    m_bgTranscribeQueue.append(audioPath);
+  }
+  if (HistoryRowWidget *row = recordingRowForPath(m_recordingsList, audioPath)) {
+    row->setDetailText(tr("в очереди на расшифровку"));
+  }
+  if (!m_bgTranscribeWorker) {
+    startNextBackgroundTranscription();
+  }
+}
+
 void MainWindow::startNextBackgroundTranscription()
 {
   while (!m_bgTranscribeQueue.isEmpty()) {
@@ -2911,7 +3013,9 @@ void MainWindow::startNextBackgroundTranscription()
     const QList<itl::RecordingEntry> recordings = itl::listRecordings(directory);
     const itl::RecordingEntry *found = nullptr;
     for (const itl::RecordingEntry &entry : recordings) {
-      if (entry.primaryAudioPath == audioPath || entry.audioPaths.contains(audioPath)) {
+      if (entry.primaryAudioPath == audioPath || entry.audioPaths.contains(audioPath)
+          || (!entry.transcriptPath.isEmpty()
+              && itl::recordingTranscriptPath(audioPath) == entry.transcriptPath)) {
         found = &entry;
         break;
       }
@@ -3901,6 +4005,7 @@ void MainWindow::cancelDemoIncomingCallRequest()
 void MainWindow::stopDemoCallSimulation()
 {
   cancelDemoIncomingCallRequest();
+  stopDemoVideoSimulation();
   if (!m_demoCallLeg.isEmpty()) {
     m_calls->stopIncomingRingPlayback();
     m_calls->resumeExternalMedia();
@@ -3993,17 +4098,32 @@ void MainWindow::startDemoVoiceSimulation()
   m_demoVoiceTimer->start(400);
 }
 
-void MainWindow::startDemoCallSimulation(const QString &peer, const QString &displayName, const QString &detail)
+void MainWindow::startDemoCallSimulation(const QString &peer, const QString &displayName, const QString &detail,
+                                         bool videoCall)
 {
   if (!m_activeLeg.isEmpty() || !m_activeIncomingLeg.isEmpty()) {
     return;
   }
+  const QByteArray selectedCamera = m_demoCameraId;
+  const QString selectedScreen = m_demoScreenName;
+  const bool selectedScreenSharing = m_demoScreenSharing;
   stopDemoCallSimulation();
+  if (videoCall) {
+    m_demoCameraId = selectedCamera;
+    m_demoScreenName = selectedScreen;
+    m_demoScreenSharing = selectedScreenSharing;
+  }
+  m_demoVideoCall = videoCall;
   m_demoCallLeg = QString(kDemoCallLeg);
   m_activeLeg = m_demoCallLeg;
   m_activeIncomingLeg.clear();
   loadCallNotes(peer);
   m_callWindow->showOutgoing(peer, displayName, detail);
+  if (videoCall) {
+    m_callWindow->setVideoCall(true);
+    m_callWindow->setVideoSending(true);
+    m_callWindow->setScreenSharing(m_demoScreenSharing);
+  }
   m_callWindow->setAvatarColor(m_client->chat()->peerColor(peer));
   m_callWindow->setAvatarPixmap(m_client->chat()->peerAvatar(peer));
   m_calls->pauseExternalMedia();
@@ -4022,6 +4142,9 @@ void MainWindow::startDemoCallSimulation(const QString &peer, const QString &dis
       }
       m_callWindow->updateState(QStringLiteral("connected"), displayName);
       markCallConnected(m_demoCallLeg);
+      if (m_demoVideoCall) {
+        startDemoVideoSimulation();
+      }
       itl::JabraHeadset::instance().showInCall();
       m_callWindow->beginConversationTimer();
       startDemoVoiceSimulation();
@@ -4126,8 +4249,9 @@ bool MainWindow::serverVideoUiAvailable() const
 {
   // The official PBX does not advertise videoEnabled in getcommunicatorsettings,
   // but it may still pass an H.264 WebRTC media section through call signalling.
-  // Keep the experimental client-side toggle available on every real session.
-  return m_online && !m_demoMode;
+  // Keep the experimental client-side toggle available on every real session,
+  // and allow the demo/test account to exercise the video call UI locally.
+  return m_online;
 }
 
 bool MainWindow::shouldNotifyForChatMessage(const QString &peer) const
@@ -4705,6 +4829,172 @@ void MainWindow::onCallFromRow(const QString &peer)
   m_callWindow->setAvatarPixmap(m_client->chat()->peerAvatar(peer));
 }
 
+void MainWindow::startDemoVideoSimulation()
+{
+  if (!m_demoMode || !m_demoVideoCall || m_activeLeg != m_demoCallLeg) {
+    return;
+  }
+  m_demoVideoSending = true;
+  m_demoVideoFrameIndex = 0;
+  bool started = false;
+  if (m_demoScreenSharing) {
+    started = m_demoScreenCapture->start(640, 360, 15, m_demoScreenName);
+  } else {
+    started = m_demoVideoCapture->start(640, 360, 15, m_demoCameraId);
+  }
+  if (!started) {
+    m_demoVideoSending = false;
+    m_callWindow->setVideoSending(false);
+    onStatusMessage(m_demoScreenSharing ? tr("Тестовый видеозвонок: экран недоступен")
+                                        : tr("Тестовый видеозвонок: камера недоступна"));
+  }
+  if (!m_demoVideoTimer) {
+    m_demoVideoTimer = new QTimer(this);
+    connect(m_demoVideoTimer, &QTimer::timeout, this, &MainWindow::renderDemoRemoteVideoFrame);
+  }
+  m_demoVideoTimer->start(66);
+  renderDemoRemoteVideoFrame();
+}
+
+void MainWindow::stopDemoVideoSimulation()
+{
+  if (m_demoVideoTimer) {
+    m_demoVideoTimer->stop();
+  }
+  if (m_demoVideoCapture) {
+    m_demoVideoCapture->stop();
+  }
+  if (m_demoScreenCapture) {
+    m_demoScreenCapture->stop();
+  }
+  m_demoVideoCall = false;
+  m_demoVideoSending = false;
+  m_demoScreenSharing = false;
+  m_demoVideoBlur = false;
+}
+
+void MainWindow::setDemoVideoSending(bool enabled)
+{
+  if (!m_demoMode) {
+    return;
+  }
+  if (!m_demoVideoCall) {
+    if (!enabled) {
+      return;
+    }
+    m_demoVideoCall = true;
+    m_callWindow->setVideoCall(true);
+    startDemoVideoSimulation();
+    return;
+  }
+  m_demoVideoSending = enabled;
+  if (enabled) {
+    bool started = false;
+    if (m_demoScreenSharing) {
+      started = m_demoScreenCapture->start(640, 360, 15, m_demoScreenName);
+    } else {
+      started = m_demoVideoCapture->start(640, 360, 15, m_demoCameraId);
+    }
+    if (!started) {
+      m_demoVideoSending = false;
+      onStatusMessage(m_demoScreenSharing ? tr("Тестовый видеозвонок: экран недоступен")
+                                          : tr("Тестовый видеозвонок: камера недоступна"));
+    }
+  } else {
+    if (m_demoVideoCapture) {
+      m_demoVideoCapture->stop();
+    }
+    if (m_demoScreenCapture) {
+      m_demoScreenCapture->stop();
+    }
+    m_callWindow->setLocalVideoFrame(QImage());
+  }
+  m_callWindow->setVideoSending(m_demoVideoSending);
+}
+
+void MainWindow::setDemoVideoScreenSharing(bool enabled)
+{
+  if (!m_demoMode || !m_demoVideoCall) {
+    return;
+  }
+  m_demoScreenSharing = enabled;
+  if (m_demoVideoCapture) {
+    m_demoVideoCapture->stop();
+  }
+  if (m_demoScreenCapture) {
+    m_demoScreenCapture->stop();
+  }
+  bool started = false;
+  if (m_demoVideoSending) {
+    if (m_demoScreenSharing) {
+      started = m_demoScreenCapture->start(640, 360, 15, m_demoScreenName);
+    } else {
+      started = m_demoVideoCapture->start(640, 360, 15, m_demoCameraId);
+    }
+    if (!started) {
+      m_demoVideoSending = false;
+      onStatusMessage(m_demoScreenSharing ? tr("Тестовый видеозвонок: экран недоступен")
+                                          : tr("Тестовый видеозвонок: камера недоступна"));
+    }
+  }
+  m_callWindow->setVideoSending(m_demoVideoSending);
+  m_callWindow->setScreenSharing(m_demoScreenSharing && m_demoVideoSending);
+}
+
+void MainWindow::updateDemoVideoLocalFrame(const QImage &frame)
+{
+  if (!m_demoMode || !m_demoVideoCall || !m_demoVideoSending || frame.isNull()) {
+    return;
+  }
+  QImage outgoing = frame;
+  if (m_demoVideoBlur) {
+    outgoing = frame.scaled(40, 23, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                   .scaled(frame.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+  }
+  if (CallWindow *win = callWindowForLeg(m_activeLeg)) {
+    win->setLocalVideoFrame(outgoing);
+  }
+}
+
+void MainWindow::renderDemoRemoteVideoFrame()
+{
+  if (!m_demoMode || !m_demoVideoCall || !m_callWindow) {
+    return;
+  }
+  const int w = 640;
+  const int h = 360;
+  QImage image(w, h, QImage::Format_RGB888);
+  QPainter painter(&image);
+  painter.fillRect(image.rect(), QColor(24, 32, 44));
+  const int shift = (m_demoVideoFrameIndex * 4) % w;
+  for (int x = -w; x < w * 2; ++x) {
+    const int band = ((x + shift) / 48) % 2;
+    painter.fillRect(x, 0, 48, h, band ? QColor(35, 70, 110) : QColor(24, 32, 44));
+  }
+  const int ballX = 40 + (m_demoVideoFrameIndex * 6) % (w - 80);
+  const int ballY = h / 2 - 30 + qRound(qSin(m_demoVideoFrameIndex * 0.12) * 60.0);
+  painter.setBrush(QColor(240, 180, 60));
+  painter.setPen(Qt::NoPen);
+  painter.drawEllipse(QPoint(ballX, ballY), 26, 26);
+  painter.setPen(Qt::white);
+  QFont font = painter.font();
+  font.setPixelSize(28);
+  font.setBold(true);
+  painter.setFont(font);
+  painter.drawText(image.rect().adjusted(0, 0, 0, -40), Qt::AlignCenter,
+                   tr("ТЕСТ ВИДЕОЗВОНКА"));
+  font.setPixelSize(16);
+  font.setBold(false);
+  painter.setFont(font);
+  painter.drawText(image.rect().adjusted(0, 40, 0, 0), Qt::AlignCenter,
+                   tr("Демо-аккаунт · кадр %1").arg(m_demoVideoFrameIndex));
+  painter.end();
+  ++m_demoVideoFrameIndex;
+  if (CallWindow *win = callWindowForLeg(m_activeLeg)) {
+    win->setRemoteVideoFrame(image);
+  }
+}
+
 void MainWindow::onVideoCallFromRow(const QString &peer)
 {
   if (!serverVideoUiAvailable()) {
@@ -4715,8 +5005,15 @@ void MainWindow::onVideoCallFromRow(const QString &peer)
   if (sourceDialog.exec() != QDialog::Accepted) {
     return;
   }
-  const bool oscPeer = !m_demoMode && m_client->chat()->isOscPeer(peer);
-  if (oscPeer) {
+  if (m_demoMode) {
+    m_demoCameraId = sourceDialog.cameraId();
+    m_demoScreenName = sourceDialog.screenName();
+    m_demoScreenSharing = sourceDialog.screenSelected();
+    startDemoCallSimulation(peer, displayNameForPeer(peer), detailForPeer(peer), true);
+    return;
+  }
+  const QString oscPeer = oscPeerForCallPeer(peer);
+  if (!oscPeer.isEmpty()) {
     m_p2pVideo->setVideoSource(sourceDialog.cameraId(), sourceDialog.screenName(),
                                sourceDialog.screenSelected());
     m_activeLeg = m_calls->startOutgoingCall(peer, false);
@@ -4778,16 +5075,16 @@ void MainWindow::setupWaitingCallWindow()
     if (leg.isEmpty()) {
       return;
     }
-#ifdef Q_OS_WIN
-    if (enabled) {
+    if (enabled && !isWaylandScreenPortal()) {
       VideoSourceDialog sourceDialog(/*screensOnly=*/true, this);
       if (sourceDialog.exec() != QDialog::Accepted) {
         m_waitingCallWindow->setScreenSharing(false);
         return;
       }
       m_calls->setVideoSource({}, sourceDialog.screenName(), true);
+    } else if (enabled) {
+      m_calls->setVideoSource({}, {}, true);
     }
-#endif
     m_calls->setScreenSharing(leg, enabled);
   });
   connect(m_waitingCallWindow, &CallWindow::videoBlurRequested, this, [this](bool enabled) {
@@ -4842,6 +5139,39 @@ QString MainWindow::callPeerForLeg(const QString &leg) const
   }
   if (m_callTracking.contains(leg)) {
     return m_callTracking.value(leg).peer;
+  }
+  return {};
+}
+
+QString MainWindow::oscPeerForCallPeer(const QString &peer) const
+{
+  if (peer.isEmpty() || m_demoMode || !m_client || !m_client->chat()) {
+    return {};
+  }
+  itl::ChatManager *chat = m_client->chat();
+  if (chat->isOscPeer(peer)) {
+    return chat->normalizedPeer(peer);
+  }
+  const QString local = peer.section(QLatin1Char('@'), 0, 0).trimmed();
+  const QString normalizedLocal = itl::AddressBookManager::normalizePhone(local);
+  for (auto it = m_contacts.cbegin(); it != m_contacts.cend(); ++it) {
+    if (it.value().isSelf) {
+      continue;
+    }
+    const ContactEntry &entry = it.value();
+    const bool matches = it.key().compare(peer, Qt::CaseInsensitive) == 0
+        || it.key().section(QLatin1Char('@'), 0, 0).compare(local, Qt::CaseInsensitive) == 0
+        || (!entry.login.isEmpty() && entry.login.compare(local, Qt::CaseInsensitive) == 0)
+        || (!entry.ext.isEmpty() && (entry.ext == local || entry.ext == normalizedLocal))
+        || (!entry.phone.isEmpty()
+            && itl::AddressBookManager::normalizePhone(entry.phone) == normalizedLocal);
+    if (matches && chat->isOscPeer(it.key())) {
+      return chat->normalizedPeer(it.key());
+    }
+  }
+  const QString resolved = resolvePeer(peer);
+  if (!resolved.isEmpty() && resolved != peer && chat->isOscPeer(resolved)) {
+    return chat->normalizedPeer(resolved);
   }
   return {};
 }
@@ -4903,9 +5233,9 @@ void MainWindow::updateCallLegUi(const QString &leg, const QString &state, const
   }
   if (m_p2pVideo && leg == m_activeLeg
       && (state == QStringLiteral("connected") || state == QStringLiteral("resumed"))) {
-    const bool oscPeer = !m_demoMode && m_client->chat()->isOscPeer(peer);
-    m_p2pVideo->setActiveCall(leg, peer);
-    win->setVideoAvailable(oscPeer);
+    const QString oscPeer = oscPeerForCallPeer(peer);
+    m_p2pVideo->setActiveCall(leg, oscPeer.isEmpty() ? peer : oscPeer);
+    win->setVideoAvailable(!oscPeer.isEmpty());
     if (m_pendingP2pVideo && m_pendingP2pVideoLeg == leg) {
       m_pendingP2pVideo = false;
       m_pendingP2pVideoLeg.clear();
@@ -5092,6 +5422,9 @@ void MainWindow::onHangup()
     const bool ringing = session && !session->connected;
     m_activeIncomingLeg.clear();
     closeWaitingCallWindow();
+    if (m_activeLeg.isEmpty()) {
+      m_callWindow->closeCall();
+    }
     if (ringing) {
       m_calls->rejectIncomingCall(incomingLeg);
     } else {
@@ -5113,23 +5446,20 @@ void MainWindow::onHangup()
     const QString held = m_heldLeg;
     m_heldLeg.clear();
     m_onHold = false;
+    m_callWindow->closeCall();
     if (!held.isEmpty()) {
       m_calls->hangup(held);
     }
-    m_callWindow->closeCall();
     return;
   }
   m_activeLeg.clear();
   m_heldLeg.clear();
   m_onHold = false;
+  closeWaitingCallWindow();
+  m_callWindow->closeCall();
   if (!leg.isEmpty()) {
     m_calls->hangup(leg);
   }
-  if (m_calls->hasActiveCalls()) {
-    return;
-  }
-  closeWaitingCallWindow();
-  m_callWindow->closeCall();
 }
 
 void MainWindow::onAnswer()
@@ -5683,7 +6013,11 @@ void MainWindow::onCallStateChanged(const QString &leg, const QString &state, co
   }
   if (state == QStringLiteral("transferred")) {
     if (m_p2pVideo) {
-      m_p2pVideo->clearActiveCall(leg);
+      QTimer::singleShot(0, m_p2pVideo, [this, leg]() {
+        if (m_p2pVideo) {
+          m_p2pVideo->clearActiveCall(leg);
+        }
+      });
     }
     if (m_pendingP2pVideo && m_pendingP2pVideoLeg == leg) {
       m_pendingP2pVideo = false;
@@ -5712,7 +6046,11 @@ void MainWindow::onCallStateChanged(const QString &leg, const QString &state, co
   if (state == QStringLiteral("ended") || state == QStringLiteral("rejected")
       || state == QStringLiteral("error")) {
     if (m_p2pVideo) {
-      m_p2pVideo->clearActiveCall(leg);
+      QTimer::singleShot(0, m_p2pVideo, [this, leg]() {
+        if (m_p2pVideo) {
+          m_p2pVideo->clearActiveCall(leg);
+        }
+      });
     }
     if (m_pendingP2pVideo && m_pendingP2pVideoLeg == leg) {
       m_pendingP2pVideo = false;

@@ -37,12 +37,12 @@ QString playbackStatus(const QString &service)
 
 void callPlayerMethod(const QString &service, const char *method)
 {
-  QDBusInterface player(service, QStringLiteral("/org/mpris/MediaPlayer2"),
-                        QStringLiteral("org.mpris.MediaPlayer2.Player"), QDBusConnection::sessionBus());
-  if (!player.isValid()) {
-    return;
-  }
-  player.call(method);
+  // Fire-and-forget D-Bus call: a slow media player must not block call
+  // teardown / call-window closing on the UI thread.
+  const QDBusMessage message = QDBusMessage::createMethodCall(
+      service, QStringLiteral("/org/mpris/MediaPlayer2"),
+      QStringLiteral("org.mpris.MediaPlayer2.Player"), QString::fromLatin1(method));
+  QDBusConnection::sessionBus().asyncCall(message);
 }
 #endif
 
